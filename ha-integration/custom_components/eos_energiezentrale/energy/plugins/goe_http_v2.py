@@ -374,6 +374,7 @@ class GoEHTTPv2(WallboxDriver):
     def _simulate_unplugging(self,data):
         """Let the charger simulate unplugging and restart the released session."""
         self.unplug_attempts+=1
+        self.restarts+=1
         self.stalled_since=None
         enabled=data.get('sua') is not True
         if enabled: self._set(sua=True)

@@ -114,6 +114,11 @@ export function createUsageStore(host: Host, sources: UsageSources, storage?: Pr
       }
     } catch (failure) {
       error.value = failure instanceof Error ? failure.message : String(failure)
+      // The last report stays only while it is the selected period; it never appears under another heading.
+      if (loadedKey !== key) {
+        report.value = null
+        loadedKey = null
+      }
     } finally {
       loading.value = false
     }

@@ -257,6 +257,7 @@
     "control.area_taken.vehicle": "Control de la carga del vehículo habilitado",
     "control.area_released.battery": "Control del almacenamiento liberado",
     "control.area_released.vehicle": "Control de la carga del vehículo liberado",
+    "control.state_changed": "El estado del control ha cambiado. Selecciona de nuevo la acción.",
     "control.take": "Asumir control",
     "control.release": "Liberar control",
     "control.taken": "Control habilitado",

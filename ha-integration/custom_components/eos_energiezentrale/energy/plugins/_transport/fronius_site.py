@@ -179,7 +179,7 @@ class FroniusSite:
         if command.mode=='grid_discharge': charging=0
         if command.mode in ('limits','block_discharge') and command.net_demand_w is not None:
             charging=min(charging,max(0,-command.net_demand_w))
-            discharging=min(discharging,max(0,command.net_demand_w))
+            discharging=min(discharging,max(0,command.net_demand_w,command.required_discharge_w))
         charge_caps=[limit if reading.soc<command.max_soc else 0 for reading,limit in zip(readings,references)]
         discharge_caps=[limit if reading.soc>command.min_soc else 0 for reading,limit in zip(readings,references)]
         charge=distribute(charging,charge_caps,[device.capacity_wh*max(0,command.max_soc-reading.soc)

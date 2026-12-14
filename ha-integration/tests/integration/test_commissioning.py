@@ -71,6 +71,35 @@ class Commissioning(HomeAssistantCase):
         self.accept_plan(datetime.now(timezone.utc))
         self.assertTrue(self.app.resource_plans)
 
+    def configure(self, **options):
+        self.coordinator.app = self.app = Controller(
+            Mock(), Configuration({**DEFAULTS, **options}, Mock(), self.directory))
+
+    async def loaded_devices(self):
+        return (await self.client.request('eos_setup', {'operation': 'load'}))['result']['draft']['devices']
+
+    async def test_the_wizard_describes_the_storage_of_the_device_list(self):
+        battery = {'id': 'one', 'name': 'One', 'kind': 'battery', 'plugin': 'fronius',
+                   'parameters': {}, 'capacity_wh': 19000, 'charge_w': 2100, 'discharge_w': 2700}
+        self.configure(devices='[]')
+        self.assertNotIn('batteries', [row['kind'] for row in await self.loaded_devices()])
+        self.configure(devices=json.dumps([battery]))
+        storage = (await self.loaded_devices())[0]
+        self.assertEqual((storage['capacity_wh'], storage['charge_w'], storage['discharge_w']), (19000, 2100, 2700))
+        self.assertEqual(storage['locked'], ['capacity_wh', 'charge_w', 'discharge_w'])
+        # The common limit of the configuration stays the upper bound, as for every command.
+        self.configure(devices=json.dumps([battery]), battery_charge_w=1500)
+        self.assertEqual((await self.loaded_devices())[0]['charge_w'], 1500)
+        # EOS refuses 0 W for a direction that is switched off.
+        self.configure(devices=json.dumps([{**battery, 'discharge_w': 0}]))
+        self.assertEqual((await self.loaded_devices())[0]['discharge_w'], 1)
+
+    async def test_eos_may_charge_a_new_vehicle_at_a_charger_without_limit_synchronisation(self):
+        token = (await self.review())['result']['token']
+        await self.client.request('eos_setup', {'operation': 'apply', 'token': token, 'confirm': True})
+        rates = self.backend.current['devices']['electric_vehicles']['ev1']['charge_rates']
+        self.assertEqual((rates[0], rates[1], rates[-1], len(rates)), (0, 6 / 16, 1, 12))
+
     async def test_applying_requires_released_control_and_an_explicit_confirmation(self):
         token = (await self.review())['result']['token']
         self.app.armed = True

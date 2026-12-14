@@ -9,7 +9,7 @@ from .contracts import (
     InverterReading, Measurement, PluginContractError, PluginField, PluginInfo, PowerSupplyReading,
     UnsupportedFeature, WallboxDriver, WallboxFeatures, WallboxReading,
 )
-from .device_io import DeviceConfirmationError, DeviceNotReady, confirmed_state, entities
+from .device_io import DeviceConfirmationError, DeviceNotReady, PendingStart, confirmed_state, entities
 from .diagnostics import entity_reading, partial_read_failure, plugin_operation, report_plugin_read
 from .entity_wallbox import EntityWallbox
 from .failures import DeviceReadError, HardwareAPIError, PluginParameterError
@@ -25,7 +25,7 @@ __all__ = [
     'API_VERSION', 'BatteryCommand', 'BatteryDriver', 'BatteryFeatures', 'BatteryReading', 'InverterDriver',
     'InverterReading', 'Measurement', 'PluginContractError', 'PluginField', 'PluginInfo', 'PowerSupplyReading',
     'UnsupportedFeature', 'WallboxDriver', 'WallboxFeatures', 'WallboxReading',
-    'DeviceConfirmationError', 'DeviceNotReady', 'confirmed_state', 'entities',
+    'DeviceConfirmationError', 'DeviceNotReady', 'PendingStart', 'confirmed_state', 'entities',
     'entity_reading', 'partial_read_failure', 'plugin_operation', 'report_plugin_read',
     'EntityWallbox', 'DeviceReadError', 'HardwareAPIError', 'PluginParameterError',
     'NoRedirect', 'RequestDeadline', 'base_url', 'request', 'parameters',

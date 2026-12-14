@@ -59,6 +59,21 @@ def reported_box(box, reading, driver, options):
     return box
 
 
+# The control never releases more to a wallbox without its own limits: 16 A on three phases.
+VEHICLE_MAX_W = 16 * 3 * 230
+
+
+def wallbox_current(options):
+    """Highest current [A] the control releases to such a wallbox."""
+    return min(options.get('max_current_a', 16), VEHICLE_MAX_W / 230 / vehicle_phases(options))
+
+
+def current_steps(maximum):
+    """Charge rates of whole amperes from 6 A up to the highest current, for a wallbox
+    whose limits are not synchronised to EOS while it runs."""
+    return [0., *sorted({round(amps / maximum, 9) for amps in (*range(6, floor(maximum) + 1), maximum)})]
+
+
 def charging_profile(box, driver, options, daily, connected):
     if box.max_phases is None or box.maximum is None or box.nominal_voltage is None:
         return (None, None, (0.,), False)

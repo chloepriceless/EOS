@@ -331,3 +331,81 @@ def test_the_hour_the_comparison_starts_in_does_not_count_the_whole_ledger_hour(
         result = report['savings']
         # Constant load: 10 of the 30 booked minutes are compared.
         assert result['actual_eur'] == pytest.approx((net['net_eur'] - net['base_eur']) / 3)
+
+
+def fixed_tariff(price):
+    return {'base_price_history': [{'valid_from': '', 'amount_eur': 0, 'period': 'month',
+                                    'grid_price_source': 'fixed', 'grid_price_ct': price}]}
+
+
+@pytest.mark.parametrize('earlier_release', [False, True])
+@pytest.mark.parametrize('price', [10, 30, 40])
+def test_a_tariff_corrected_afterwards_changes_both_homes_alike(price, earlier_release):
+    start = NOW.replace(minute=0, second=0, microsecond=0)
+    house = {'solar': 0, 'grid': 2000, 'house_total': 2000, 'house': 1000, 'heat': 0, 'car': 1000}
+    with temporary_project_directory() as directory:
+        ledger = Accounting(directory, ZoneInfo('Europe/Berlin'))
+        # A home that only buys from the grid saves nothing, whatever the electricity costs.
+        for minute in range(0, 61, 10):
+            ledger.observe(sample(start + timedelta(minutes=minute), **house))
+        if earlier_release:
+            with closing(ledger.connect()) as db, db:
+                for hour, day, payload in db.execute('SELECT hour,day,payload FROM savings').fetchall():
+                    old = {key: value for key, value in json.loads(payload).items() if key not in savings.IMPORTS}
+                    db.execute('UPDATE savings SET payload=? WHERE hour=? AND day=?', (json.dumps(old), hour, day))
+        ledger.configure(fixed_tariff(price))
+        result = ledger.report({'period': 'day'}, start + timedelta(hours=1))['savings']
+    assert result['actual_eur'] == pytest.approx(2 * price / 100)
+    assert result['comparison_eur'] == pytest.approx(2 * price / 100)
+    assert result['saving_eur'] == pytest.approx(0)
+    assert result['car_eur'] == pytest.approx(0) and result['other_eur'] == pytest.approx(0)
+
+
+@pytest.mark.parametrize('unpriced_minutes, comparison', [(70, 0.2), (30, 0.1)])
+def test_an_old_hour_of_unpriced_import_is_not_valued_with_another_price(unpriced_minutes, comparison):
+    """Booked as free it is valued with the tariff; an hour with both has no known comparison."""
+    start = NOW.replace(minute=0, second=0, microsecond=0)
+    house = {'solar': 0, 'grid': 1000, 'house_total': 1000, 'house': 1000, 'heat': 0, 'car': 0}
+    with temporary_project_directory() as directory:
+        ledger = Accounting(directory, ZoneInfo('Europe/Berlin'))
+        for minute in range(0, 121, 10):
+            price = {'price': None} if minute < unpriced_minutes else {}
+            ledger.observe(sample(start + timedelta(minutes=minute), **house, **price))
+        with closing(ledger.connect()) as db, db:
+            for hour, day, payload in db.execute('SELECT hour,day,payload FROM savings').fetchall():
+                old = {key: value for key, value in json.loads(payload).items() if key not in savings.IMPORTS}
+                db.execute('UPDATE savings SET payload=? WHERE hour=? AND day=?', (json.dumps(old), hour, day))
+        ledger.configure(fixed_tariff(10))
+        result = ledger.report({'period': 'day'}, start + timedelta(hours=2))['savings']
+    assert result['comparison_eur'] == pytest.approx(comparison)
+    assert result['saving_eur'] == pytest.approx(0)
+
+
+@pytest.mark.parametrize('booked_ct, usable, cost', [(30, True, 1.), (None, False, 3.)])
+def test_an_old_hour_without_any_known_price_has_no_comparison(booked_ct, usable, cost):
+    amount = {**savings.empty(), 'sim_import_kwh': 10., 'full_eur': 3.}
+    for key in savings.IMPORTS:
+        del amount[key]
+    assert savings.reprice(amount, 10, booked_ct) is usable
+    assert amount['full_eur'] == pytest.approx(cost)
+
+
+def test_a_session_correction_lowers_the_booked_import_cost_with_the_energy():
+    # The house imported 1 kWh at 10 ct and the vehicle 1 kWh at 50 ct later in the hour.
+    amount = {**savings.empty(), 'full_import_kwh': 2., 'full_import_eur': .6, 'full_eur': .6, 'car_baseline_kwh': 1.}
+    savings.correct(amount, {'vehicle': 'car', 'kwh': -1., 'eur': -.5, 'import_kwh': -1., 'import_eur': -.5})
+    assert amount['full_import_eur'] == pytest.approx(.1)
+    savings.reprice(amount, 30, None)
+    assert amount['full_eur'] == pytest.approx(.3)
+
+
+def test_a_fixed_tariff_applies_to_the_import_of_each_vehicle():
+    model, total = savings.SavingsModel(), savings.empty()
+    for price, name in ((10, 'a'), (50, 'b')):
+        watts = {key: 1000. if key == name else 0. for key in 'ab'}
+        savings.add(total, model.interval({'solar': 0, 'house_total': 1000}, 1, price, 0, None,
+                                          {key: (value, {}) for key, value in watts.items()}, 'hour|day'))
+    assert {key: value['eur'] for key, value in total['vehicles'].items()} == pytest.approx({'a': .1, 'b': .5})
+    savings.reprice(total, 30, None)
+    assert {key: value['eur'] for key, value in total['vehicles'].items()} == pytest.approx({'a': .3, 'b': .3})
+    assert total['full_eur'] == pytest.approx(.6)

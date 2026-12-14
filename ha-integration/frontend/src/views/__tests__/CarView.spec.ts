@@ -373,6 +373,17 @@ describe('charging goals', () => {
     expect(goals()[0]?.textContent).toContain('Noch nicht gespeichert')
   })
 
+  it('keep an edit and a new goal made before the first refresh', async () => {
+    const { refreshWith } = open('car/id4')
+    await flush()
+    input(goals()[0]?.querySelector<HTMLInputElement>('input[name=target_soc]') ?? null, '66', ['input'])
+    root.querySelector<HTMLButtonElement>('#vehicle-goals .panel-heading button')?.click()
+    await refreshWith(fleet())
+    expect(goals()).toHaveLength(2)
+    expect(goals()[0]?.querySelector('.goal-when b')?.textContent).toBe('66 %')
+    expect(goals()[0]?.textContent).toContain('Noch nicht gespeichert')
+  })
+
   it('start fresh on another vehicle page', async () => {
     const { view } = open('car/id4')
     await flush()

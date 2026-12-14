@@ -263,7 +263,12 @@ class EOSSync:
             if kind == 'prices' and not self.app.needs_eos_prices():
                 continue
             task = self.poll_tasks.get(kind)
-            if (task and not task.done()) or now - self.poll_started.get(kind, float('-inf')) < interval:
+            if task and not task.done():
+                continue
+            due = now - self.poll_started.get(kind, float('-inf')) >= interval
+            if kind == 'solution':
+                due = self.app.forecast_due(datetime.now(timezone.utc), due)
+            if not due:
                 continue
             self.poll_started[kind] = now
             self.poll_tasks[kind] = self.coordinator.hass.async_create_background_task(

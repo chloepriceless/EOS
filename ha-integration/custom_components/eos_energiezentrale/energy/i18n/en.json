@@ -257,6 +257,7 @@
     "control.area_taken.vehicle": "Vehicle charging control enabled",
     "control.area_released.battery": "Storage control released",
     "control.area_released.vehicle": "Vehicle charging control released",
+    "control.state_changed": "The control state has changed. Please choose again.",
     "control.take": "Take control",
     "control.release": "Release control",
     "control.taken": "Control enabled",

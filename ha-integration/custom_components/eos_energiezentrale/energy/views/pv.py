@@ -4,6 +4,7 @@ from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from ..sdk.values import instant, number
+from .charge import pv_surplus_w
 
 HOUR = timedelta(hours=1)
 # Hours with less forecast PV than this count as dark and may be folded into a night block.
@@ -133,8 +134,8 @@ def _battery_grid(forecast, now, end):
     for start, stop, power, row in _slots(forecast, 'battery'):
         if stop <= now or start >= end:
             continue
-        solar = number(row.get('solar')) or 0.
-        charging = power > CHARGING_W and solar < power * .8
+        # PV that covers the house load does not reach the battery.
+        charging = power > CHARGING_W and (pv_surplus_w(row) or 0.) < power * .8
         if charging:
             hours = (stop - max(start, now)).total_seconds() / 3600
             price = number(row.get('price'))

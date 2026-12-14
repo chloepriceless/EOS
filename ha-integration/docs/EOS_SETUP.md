@@ -36,8 +36,17 @@ Er steht wie das übrige Panel nur Home-Assistant-Administratoren zur Verfügung
    „Beibehalten“ erscheint nur, wenn EOS bereits einen Anbieter verwendet.
 4. **Speicher & Fahrzeuge:** Gerätezuordnungen und Profile prüfen. Bekannte
    Hardwaregrenzen sind übernommen und werden in der HA-Konfiguration geändert.
-   Fehlt die Speicherkapazität, kann sie für EOS angegeben werden. Die
-   Wechselrichter-Nennleistung und dessen Zuordnung prüfen. Weitere, nicht von der
+   Mit einer Geräteliste gelten die Kapazität aller Speicher zusammen und ihre
+   Leistung, begrenzt durch die gemeinsamen Grenzwerte; ohne Speicher in der Liste
+   legt der Assistent keinen an. Fehlt die Speicherkapazität, kann sie für EOS
+   angegeben werden. Ein neues Fahrzeug bleibt gesperrt (`charge_rates: [0]`), bis die
+   Energiezentrale die Ladegrenzen erstmals überträgt (go-e, NRGkick lokal, OCPP). An
+   Ladegeräten ohne diese laufende Übertragung schreibt der Assistent die Stromstufen
+   ab 6 A in ganzen Ampere; ein früher dort gesperrt angelegtes Fahrzeug gibt ein
+   erneuter Durchlauf frei, vorhandene Stufen bleiben erhalten. Die
+   Wechselrichter-Nennleistung und dessen Zuordnung prüfen. Eine Wechselrichter-ID
+   lässt sich nicht ändern, solange in EOS ein anderer Wechselrichter denselben
+   Speicher verwendet; EOS würde sonst jede Planung ablehnen. Weitere, nicht von der
    Energiezentrale verwaltete EOS-Geräte werden nicht entfernt.
 5. **Tarif & Verbrauch:** einen Festpreis oder einen verfügbaren dynamischen
    Anbieter wählen. Dynamische Preise verwenden einen Netto-Aufschlag und eine

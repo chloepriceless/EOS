@@ -62,6 +62,13 @@ def test_start_waits_for_continuous_surplus_and_prepares_battery_before_car(cont
     assert control.app.snapshot(NOW)['pv_battery_support']['required_w']==880
 
 
+def test_a_supported_start_stays_within_the_import_limit_until_the_storage_follows(control):
+    # 500 W surplus and 600 W limit do not carry 1380 W before the storage discharges.
+    control.config.options['grid_limit_w'] = 600
+    start(control)
+    control.box.charge.assert_not_called()
+
+
 def test_two_percentage_point_hysteresis_and_stop_at_floor(control):
     for second in (0,20,40,60): sample(control,second,soc=51.9)
     control.box.charge.assert_not_called()

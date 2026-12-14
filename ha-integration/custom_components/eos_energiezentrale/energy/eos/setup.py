@@ -221,6 +221,12 @@ def horizon_settings(optimization):
             genetic.get('tail_horizon_hours') or optimization.get('tail_horizon_hours') or 0)
 
 
+def basis(current, patch):
+    """What a preview depends on: the values it changes and which inverter holds which battery."""
+    inverters = current.get('devices', {}).get('inverters') or {}
+    return digest([projection(current, patch), {key: (row or {}).get('battery_id') for key, row in inverters.items()}])
+
+
 def projection(current, patch):
     if isinstance(patch, dict):
         source = current if isinstance(current, dict) else {}
@@ -300,7 +306,7 @@ class EOSSetup:
                 device = (devices.get(kind) or {}).get(resource, {}) or {}
                 adjustment = device.get('profile_adjustment') or {}
                 # Charge rates come from the local plugin only; the browser neither sees nor edits them.
-                row = {**{key: value for key, value in supplied.items() if key != 'charge_rates'},
+                row = {**{key: value for key, value in supplied.items() if key not in ('charge_rates', 'initial_charge_rates')},
                        'capacity_wh': supplied.get('capacity_wh') or device.get('effective_nominal_capacity_wh') or device.get('capacity_wh') or 10000,
                        'charge_w': supplied['charge_w'] if supplied.get('charge_w') is not None else device.get('effective_max_charge_power_w') or device.get('max_charge_power_w') or 5000,
                        'profile': device.get('battery_profile', 'generic-lfp'),
@@ -472,21 +478,30 @@ class EOSSetup:
             # The wizard targets the profile API; older incompatible servers fail the schema check before writing.
             base = {**existing, 'battery_profile': identifier(row['profile'])}
             desired = {'device_id': resource, 'battery_profile': base['battery_profile'], **limits_patch(base, desired)}
-            if not existing and kind == 'electric_vehicles':
-                desired['charge_rates'] = [0.]
-            if kind == 'electric_vehicles' and 'charge_rates' in supplied:
+            rates = None
+            if kind == 'electric_vehicles':
+                # Without any positive rate EOS can never charge the vehicle.
+                blocked = not existing or existing.get('charge_rates') is not None and not any(existing['charge_rates'])
                 # A charger with a fixed current can only be off or at full power.
-                rates = supplied['charge_rates']
+                rates = supplied.get('charge_rates', supplied.get('initial_charge_rates') if blocked else None)
+                if not existing and rates is None:
+                    rates = [0.]  # Released by the running synchronisation of the charger's limits.
+            if rates is not None:
                 if (not isinstance(rates, list) or not rates
                         or any(isinstance(rate, bool) or number(rate) is None or not 0 <= rate <= 1 for rate in rates)):
                     rejected('invalid_type', 'charge_rates')
                 desired['charge_rates'] = [float(rate) for rate in rates]
             patch.setdefault('devices', {}).setdefault(kind, {})[resource] = desired
-        if any(row['kind'] == 'batteries' for row in hardware) or d['planes']:
+        # EOS plans nothing without an inverter, not even a vehicle or an appliance.
+        if any(row['kind'] == 'batteries' for row in hardware) or d['planes'] or not current.get('devices', {}).get('inverters'):
             resource = identifier(d['inverter_id'])
             battery = next((row['resource'] for row in hardware if row['kind'] == 'batteries'), None)
             existing = (current.get('devices', {}).get('inverters') or {}).get(resource, {})
-            if existing and existing.get('battery_id') != battery:
+            # EOS plans nothing with two inverters on one battery, for example after a changed id.
+            taken = battery is not None and any(
+                key != resource and (row or {}).get('battery_id') == battery
+                for key, row in (current.get('devices', {}).get('inverters') or {}).items())
+            if taken or existing and existing.get('battery_id') != battery:
                 rejected('invalid_type', 'resource')
             patch.setdefault('devices', {})['inverters'] = {resource: {
                 'device_id': resource, 'inverter_profile': identifier(d['inverter_profile']),
@@ -528,7 +543,7 @@ class EOSSetup:
             collect(patch, current)
             token = secrets.token_urlsafe(32)
             self.pending = {'token': token, 'at': monotonic(), 'patch': patch,
-                            'basis': digest(projection(current, patch)), 'hardware': digest(hardware)}
+                            'basis': basis(current, patch), 'hardware': digest(hardware)}
             return {'token': token, 'changes': changes, 'expires_seconds': TTL}
 
     def apply(self, token, hardware, before_write=lambda: None):
@@ -539,7 +554,7 @@ class EOSSetup:
                 rejected('setup_preview_expired')
             current = self.configuration()
             patch = pending['patch']
-            if digest(projection(current, patch)) != pending['basis']:
+            if basis(current, patch) != pending['basis']:
                 self.pending = None
                 rejected('setup_conflict')
             # Consume before the first write. A timed-out write is never blindly repeated.

@@ -78,6 +78,56 @@ def test_a_fixed_current_charger_gets_only_off_or_full_power_in_eos(setup_backen
     assert backend.current['devices']['electric_vehicles']['ev1']['charge_rates'] == [0., 1.]
 
 
+def test_a_charger_without_running_limit_synchronisation_is_released_by_the_wizard(setup_backend):
+    setup, backend = setup_backend
+    hardware = deepcopy(HARDWARE)
+    hardware[1]['initial_charge_rates'] = [0., .5, 1.]
+
+    def run():
+        values = setup.load(hardware, LOCATION)['draft']
+        assert all('initial_charge_rates' not in row for row in values['devices'])
+        setup.apply(setup.preview(values, hardware)['token'], hardware)
+        return backend.current['devices']['electric_vehicles']['ev1']
+
+    vehicle = run()
+    assert vehicle['charge_rates'] == [0., .5, 1.]
+    # Rates chosen in EOS stay; a vehicle an earlier version left without any is repaired.
+    vehicle['charge_rates'] = [0., .7]
+    assert run()['charge_rates'] == [0., .7]
+    vehicle['charge_rates'] = [0.]
+    assert run()['charge_rates'] == [0., .5, 1.]
+
+
+def test_a_changed_inverter_id_never_leaves_two_inverters_on_one_battery(setup_backend):
+    setup, backend = setup_backend
+    setup.apply(setup.preview(draft(setup), HARDWARE)['token'], HARDWARE)
+    values = draft(setup)
+    assert values['inverter_id'] == 'inverter1'
+    values['inverter_id'] = 'other'
+    with pytest.raises(BackendError) as error:
+        setup.preview(values, HARDWARE)
+    assert (error.value.reason, error.value.fields) == ('invalid_type', ['resource'])
+    assert list(backend.current['devices']['inverters']) == ['inverter1']
+
+
+def test_an_inverter_assigned_after_the_preview_stops_the_setup(setup_backend):
+    setup, backend = setup_backend
+    token = setup.preview(draft(setup), HARDWARE)['token']
+    backend.current['devices']['inverters'] = {'other': {'device_id': 'other', 'battery_id': HARDWARE[0]['resource']}}
+    with pytest.raises(BackendError) as error:
+        setup.apply(token, HARDWARE)
+    assert error.value.reason == 'setup_conflict'
+
+
+def test_a_site_without_storage_and_pv_gets_the_inverter_eos_needs(setup_backend):
+    setup, backend = setup_backend
+    hardware = HARDWARE[1:]
+    values = {**setup.load(hardware, LOCATION)['draft'], 'planes': [], 'pv_provider': 'keep'}
+    backend.current['pvforecast'] = {'provider': None, 'planes': []}
+    setup.apply(setup.preview(values, hardware)['token'], hardware)
+    assert [row['battery_id'] for row in backend.current['devices']['inverters'].values()] == [None]
+
+
 @pytest.mark.parametrize('rates', [[], [True], [1.5], 'full'])
 def test_invalid_charge_rates_never_write_configuration(setup_backend, rates):
     setup, backend = setup_backend

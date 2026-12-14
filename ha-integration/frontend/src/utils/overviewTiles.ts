@@ -160,6 +160,7 @@ export function createOverviewTiles(host: Host, format: Format, plan?: PlanOverv
     }
     const about = value.estimated ? '≈ ' : ''
     const money = (eur: number | null | undefined) => (isNumber(eur) ? about + format.euro(eur) : '—')
+    const known = value.partial ? ` · ${t('billing.known_portion')}` : ''
     const average = () => (value.partial ? t('billing.known_portion') : isNumber(value.price_ct) ? t('billing.average_unit_price', { price: format.price(value.price_ct) }) : '')
     switch (item.id) {
       case 'savings': {
@@ -221,7 +222,7 @@ export function createOverviewTiles(host: Host, format: Format, plan?: PlanOverv
         return {
           title: heading,
           value: money(value.eur),
-          context: isNumber(value.previous_eur) ? t(`overview.previous_${item.period}`, { cost: format.euro(value.previous_eur) }) : t('overview.no_previous'),
+          context: (isNumber(value.previous_eur) ? t(`overview.previous_${item.period}`, { cost: format.euro(value.previous_eur) }) + (value.previous_partial ? ` (${t('billing.known_portion')})` : '') : t('overview.no_previous')) + known,
         }
       case 'co2_savings': {
         // Below a tonne in kg, above in tonnes; the basis tells whether the grid intensity was measured.
@@ -234,7 +235,7 @@ export function createOverviewTiles(host: Host, format: Format, plan?: PlanOverv
         return { title: heading, value: mass, context: `${format.kwh(value.kwh)} · ${basis}` }
       }
       case 'cost_forecast':
-        return { title: heading, value: `≈ ${format.euro(value.eur ?? 0)}`, context: t('overview.so_far', { cost: format.euro(value.so_far_eur ?? 0) }) }
+        return { title: heading, value: `≈ ${format.euro(value.eur ?? 0)}`, context: t('overview.so_far', { cost: format.euro(value.so_far_eur ?? 0) }) + known }
       default:
         return {
           title: heading,

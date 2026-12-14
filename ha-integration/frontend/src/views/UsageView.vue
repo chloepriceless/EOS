@@ -17,7 +17,7 @@ import { profileOf, slotsOf, type BinGroup } from '@/utils/usageCharts'
  */
 const props = defineProps<{ reportKey: string; /** Time of the panel snapshot; a newer one may reload the report. */ tick: number }>()
 const store = useUsageStore()
-const { host, text, charts, period, unit, report, loading, error } = store
+const { host, text, charts, period, unit, date, report, loading, error } = store
 const { t } = host
 const viewport = useViewport()
 const open = !narrowScreen()
@@ -34,12 +34,16 @@ const view = computed(() => report.value?.views?.[key.value])
 const balance = computed(() => report.value?.balance ?? null)
 const amount = computed(() => entryOf(report.value, key.value)?.total)
 const range = computed(() => {
-  const data = report.value
-  if (!data) return ''
+  const day = report.value?.date ?? date.value
+  if (!day) return ''
   const options: Record<Period, Intl.DateTimeFormatOptions> = { day: { dateStyle: 'long' }, month: { year: 'numeric', month: 'long' }, year: { year: 'numeric' } }
-  return new Intl.DateTimeFormat(host.locale(), { timeZone: 'UTC', ...options[period.value] }).format(new Date(`${data.date}T12:00:00Z`))
+  return new Intl.DateTimeFormat(host.locale(), { timeZone: 'UTC', ...options[period.value] }).format(new Date(`${day}T12:00:00Z`))
 })
-const current = computed(() => !report.value || report.value.end > store.today())
+const current = computed(() => {
+  if (report.value) return report.value.end > store.today()
+  const digits = { day: 10, month: 7, year: 4 }[period.value]
+  return !date.value || date.value.slice(0, digits) >= store.today().slice(0, digits)
+})
 const simulation = computed(() => key.value === 'simulation')
 const device = computed(() => (key.value.startsWith('car/') || ['house', 'heat', 'grid', 'car'].includes(key.value) ? key.value : null))
 const eyebrow = computed(() => {

@@ -109,6 +109,7 @@ class DeviceSite(BatteryDriver):
             if (self.grid_sources[0][1].provides_site_consumption
                     or all('inverter_ac' in driver.measurement_keys for _,driver in self.devices)): keys.add('house_total')
         self.measurement_keys=tuple(sorted(keys))
+        self.assigned=None
         self.site_summary={'inverter_count':len(self.devices),'battery_count':len(self.batteries),
                            'capacity_wh':size,'devices':[],'approximate':self.requires_dispatch_context}
 
@@ -205,7 +206,9 @@ class DeviceSite(BatteryDriver):
             if command.mode in {'limits','block_discharge'}:
                 if charge and discharge and command.net_demand_w is None: raise ValueError('Common grid demand missing')
                 if command.net_demand_w is not None:
-                    charge=min(charge,max(0,-command.net_demand_w));discharge=min(discharge,max(0,command.net_demand_w))
+                    # Support for a vehicle that does not draw power yet is allotted, not forced.
+                    charge=min(charge,max(0,-command.net_demand_w))
+                    discharge=min(discharge,max(0,command.net_demand_w,command.required_discharge_w))
             incoming=distribute(charge,[cap[0] if reading.soc<command.max_soc else 0
                 for cap,reading in zip(caps,readings)],
                 [row['capacity_wh']*max(0,command.max_soc-reading.soc) for (row,_),reading in zip(self.batteries,readings)])
@@ -213,19 +216,34 @@ class DeviceSite(BatteryDriver):
                 for cap,reading in zip(caps,readings)],
                 [row['capacity_wh']*max(0,reading.soc-command.min_soc) for (row,_),reading in zip(self.batteries,readings)])
             if sum(outgoing)+1e-6<command.required_discharge_w: raise ValueError('Insufficient storage support')
-            # Across unrelated plugins no common hardware-state cache exists.
-            # Confirm a neutral state everywhere before assigning a new budget.
-            for _,driver in self.batteries:
-                driver.apply(replace(command,mode='limits',charge_w=0,discharge_w=0,required_discharge_w=0),states)
-            for index,(_,driver) in enumerate(self.batteries):
-                driver.apply(replace(command,mode=command.mode if incoming[index] or outgoing[index] else 'limits',
-                    charge_w=incoming[index],discharge_w=outgoing[index],required_discharge_w=0),states)
+            shares=[replace(command,mode=command.mode if incoming[index] or outgoing[index] else 'limits',
+                charge_w=incoming[index],discharge_w=outgoing[index],required_discharge_w=0,
+                net_demand_w=command.net_demand_w*outgoing[index]/sum(outgoing)
+                    if command.net_demand_w is not None and command.net_demand_w>0 and outgoing[index]
+                    else command.net_demand_w) for index in range(len(self.batteries))]
+            assigned=[(share.mode,share.charge_w>0,share.discharge_w>0) for share in shares]
+            previous,self.assigned=self.assigned,None
+            if previous is None or [share[0] for share in previous]!=assigned:
+                # Across unrelated plugins no common hardware-state cache exists. Confirm a
+                # neutral state everywhere before a new direction; only then is it needed,
+                # otherwise every device would change its mode back and forth in each cycle.
+                for _,driver in self.batteries:
+                    driver.apply(replace(command,mode='limits',charge_w=0,discharge_w=0,required_discharge_w=0),states)
+                order=range(len(shares))
+            else:
+                # Lower first, so the common budget also holds between two commands.
+                order=sorted(range(len(shares)),key=lambda index:
+                    shares[index].charge_w+shares[index].discharge_w-previous[index][1])
+            for index in order:
+                self.batteries[index][1].apply(shares[index],states)
+            self.assigned=[(key,share.charge_w+share.discharge_w) for key,share in zip(assigned,shares)]
         except Exception:
             try: self._release(states)
             except (OSError,ValueError,RuntimeError): pass
             raise
 
     def _release(self,states):
+        self.assigned=None
         errors=[]
         for _,driver in self.batteries:
             try: driver.release(states)

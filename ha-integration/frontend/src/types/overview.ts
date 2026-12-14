@@ -66,6 +66,7 @@ export interface TileValue {
   readonly other_eur?: number | null
   /** Whole previous period (comparison) and cost so far (projection). */
   readonly previous_eur?: number | null
+  readonly previous_partial?: boolean
   readonly so_far_eur?: number | null
   /** Cheapest window of the next day and the current price. */
   readonly start?: string

@@ -63,10 +63,11 @@ export function useGoalDraft(host: Host, vehicle: ComputedRef<VehicleData | null
 
   function reset() {
     const open = new Set(rows.value.filter(row => row.open).map(row => row.id))
-    rows.value = saved.value.map(row => ({ ...row, open: open.has(row.id) }))
+    // Copies: an edit must never change the saved state it is compared with.
+    rows.value = saved.value.map(row => ({ ...row, weekdays: [...row.weekdays], open: open.has(row.id) }))
   }
   // The page mounts a new editor per vehicle; start with that vehicle's saved goals.
-  rows.value = saved.value
+  reset()
   // Unsaved edits win over a refresh; an unedited list takes the new backend state.
   watch(saved, (_, previous) => {
     if (previous && key(rows.value) === key(previous)) reset()

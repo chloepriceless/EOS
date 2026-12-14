@@ -165,7 +165,9 @@ und Warnung im Log, wenn er 30 Sekunden anhält. Andere Lesefehler, etwa HTTP 40
 oder ungültige Antworten, erscheinen sofort; die Regelung überbrückt sie trotzdem
 höchstens 30 Sekunden (Wallbox: 120 Sekunden). Überschreitet der frische Netzbezug
 während einer überbrückten Wallbox-Ablesung die Netzbezugsgrenze, stoppt die Regelung
-die Wallbox trotzdem (`grid_limit_during_wallbox_hold`).
+die Wallbox trotzdem (`grid_limit_during_wallbox_hold`), ebenso bei erreichtem Ladeziel
+(`no_charge_demand`) und an der Speicher-Untergrenze der PV-Unterstützung
+(`battery_support_floor`).
 Beginn und Ende einer solchen Überbrückung stehen nur im Debug-Log:
 `Device reading held: area=<wallbox_read|battery_read>` und
 `Device reading hold ended: area=… reason=<valid_reading|not_held>`.

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+from time import monotonic
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -272,6 +273,24 @@ class HomeAssistantRequirements(HomeAssistantCase):
         await self.settle()
         self.assertEqual(coordinator.accounting.current.pv_price(), 8.2)
         self.assertEqual(coordinator.accounting.current.effective()["capacity_wh"], 11000)
+
+    async def test_accounting_refresh_keeps_why_efficiency_curves_are_missing_and_warns_once(self):
+        from zoneinfo import ZoneInfo
+        from custom_components.eos_energiezentrale.energy.accounting.ledger import Accounting
+
+        coordinator, app = self.controller()
+        ledger = coordinator.accounting.current = Accounting(self.directory, ZoneInfo("Europe/Berlin"))
+        app.config.eos.feedin_accounting.return_value = {"constant_ct": 8.2}
+        app.config.eos.battery_accounting.side_effect = lambda _resource: {
+            "capacity_wh": 11000, "charge_efficiency": .95, "discharge_efficiency": .95,
+            "curves": None, "curves_reason": "battery_profile_unavailable"}
+        with self.assertLogs("custom_components.eos_energiezentrale.energy.accounting.ledger", "INFO") as logs:
+            for _ in range(2):
+                ledger.last_eos_attempt = None
+                coordinator.accounting.schedule_refresh()
+                await coordinator.accounting.refresh_task
+        self.assertEqual(ledger.curves_reason_view(), "battery_profile_unavailable")
+        self.assertEqual(sum("battery_profile_unavailable" in line for line in logs.output), 1)
 
     async def test_shutdown_does_not_wait_for_slow_accounting_request(self):
         from threading import Event
@@ -1792,6 +1811,28 @@ class HomeAssistantRequirements(HomeAssistantCase):
         await coordinator.eos_sync.poll('solution')
         self.assertNotIn('forecast',app.snapshot(datetime.now(timezone.utc))['errors'])
 
+    async def test_the_background_poll_keeps_the_forecast_while_eos_calculates(self):
+        app = Controller(Mock(), Configuration(dict(DEFAULTS), Mock(), self.directory))
+        app.config.eos = Mock()
+        app.config.eos.solution.side_effect = TimeoutError()
+        coordinator = EnergyCoordinator(self.hass, self.entry, app)
+        sync, now = coordinator.eos_sync, datetime.now(timezone.utc)
+        app.forecast = [{'time': now.isoformat()}]
+        health = {'status': 'alive', 'energy-management': {'stage': 'OPTIMIZATION', 'start_datetime': now.isoformat()}}
+        app.apply_eos_health(health, now)
+        sync.poll_started = {'plan': float('inf'), 'prices': float('inf')}
+        sync.schedule_polling()
+        self.assertNotIn('solution', sync.poll_tasks)
+        # Asked just before the calculation began: the answer fails, the finished forecast stays.
+        await sync.poll('solution')
+        self.assertTrue(app.forecast)
+        app.config.eos.solution.reset_mock(side_effect=True)
+        sync.poll_started['solution'] = monotonic()
+        app.apply_eos_health({**health, 'energy-management': {'stage': 'IDLE'}}, datetime.now(timezone.utc))
+        sync.schedule_polling()
+        await self.hass.async_block_till_done(wait_background_tasks=True)
+        app.config.eos.solution.assert_called_once()
+
     async def test_individual_vehicle_sensors_use_distinct_values_and_stable_identity(self):
         from custom_components.eos_energiezentrale.sensor import VehicleSensor
         coordinator,_=self.controller()
@@ -1952,6 +1993,16 @@ class HomeAssistantRequirements(HomeAssistantCase):
         await self.settle()
         self.assertTrue(app.battery_sync_managed())
         app.config.eos.set_battery_limits.assert_called_once_with("battery1", *app.battery_limits_request())
+
+    async def test_a_site_without_storage_never_sends_battery_limits(self):
+        app = Controller(Mock(), Configuration(dict(DEFAULTS), Mock(), self.directory))
+        app.config.eos = Mock()
+        # Saved by an earlier release; EOS holds no battery for this site.
+        app.config.battery_limits_managed = True
+        app.config.battery = Mock(driver=Mock(site_summary={'battery_count': 0}))
+        coordinator = EnergyCoordinator(self.hass, self.entry, app)
+        coordinator.eos_sync.schedule_battery()
+        self.assertIsNone(coordinator.eos_sync.battery_task)
 
     async def test_eos_sync_failure_log_excludes_exception_details_and_repeated_retries(self):
         app = Controller(Mock(), Configuration(dict(DEFAULTS), Mock(), self.directory))

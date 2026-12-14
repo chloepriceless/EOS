@@ -3,10 +3,19 @@ from datetime import datetime, timezone
 from .contracts import WallboxDriver, WallboxReading
 from .states import reading
 from .values import number, instant
-from .device_io import confirmed_state
+from .device_io import PendingStart, confirmed_state
 
 class EntityWallbox(WallboxDriver):
+    _pending_start = None
+
+    @property
+    def pending_start(self):
+        if self._pending_start is None:
+            self._pending_start = PendingStart()
+        return self._pending_start
+
     def _read(self, states, now):
+        self.pending_start.observe(states.get(self.ids["enable"], {}))
         power = states.get(self.ids["power"], {})
         setting = states.get(self.ids["current"], {})
         attrs = setting.get("attributes", {})
@@ -28,6 +37,10 @@ class EntityWallbox(WallboxDriver):
         # status "unknown" unless the switch is on/off). An unavailable or missing
         # switch is no evidence of a stopped charge: re-check it live, request the
         # stop and require the entity itself to confirm "off".
+        if self.pending_start.active():
+            self._operation_context={'stage':'stop_confirmation','parameter':'enable'}
+            self.pending_start.stop(self.ha, entity)
+            return
         if not state.enabled and state.status not in {"unknown", "unavailable", ""}:
             return
         current = self.ha.state(entity).get("state")
@@ -85,6 +98,8 @@ class EntityWallbox(WallboxDriver):
                             (value := number(row.get("state"))) is not None and abs(value - amps) < 0.05)
         if not state.enabled:
             self._operation_context={'stage':'enable_request','parameter':'enable'}
+            # Set before the command: a timeout does not prove that it was not carried out.
+            self.pending_start.begin()
             self.ha.set(self.ids["enable"], True)
 
 

@@ -139,7 +139,15 @@ def _amount(report, consumer):
 
 def _total_cost(report):
     amount = _amount(report, 'total') if isinstance(report, dict) else None
-    return number((amount or {}).get('cost_eur')) if isinstance(amount, dict) else None
+    # Consumption without any known price has no cost; its sum of 0 EUR is not a price.
+    if not isinstance(amount, dict) or amount.get('cost_available', True) is False:
+        return None
+    return number(amount.get('cost_eur'))
+
+
+def _partial_cost(report):
+    amount = _amount(report, 'total') if isinstance(report, dict) else None
+    return bool(isinstance(amount, dict) and amount.get('cost_partial'))
 
 
 def _projection(report, now):
@@ -193,12 +201,15 @@ def _value(item, report, previous=None, now=None):
     if kind == 'cost_compare':
         # The running period against the whole previous one; no percentage for an unfinished period.
         cost, before = _total_cost(report), _total_cost(previous)
-        return {'available': cost is not None, 'eur': cost, 'previous_eur': before}
+        return {'available': cost is not None, 'eur': cost, 'previous_eur': before,
+                **({'partial': True} if _partial_cost(report) else {}),
+                **({'previous_partial': True} if before is not None and _partial_cost(previous) else {})}
     if kind == 'cost_forecast':
         cost, share = _total_cost(report), _projection(report, now)
         if cost is None or share is None or share < MIN_PROJECTION_SHARE:
             return {'available': False}
-        return {'available': True, 'eur': cost / share, 'so_far_eur': cost, 'estimated': True}
+        return {'available': True, 'eur': cost / share, 'so_far_eur': cost, 'estimated': True,
+                **({'partial': True} if _partial_cost(report) else {})}
     if kind == 'pv_energy':
         kwh = number(balance.get('pv_kwh'))
         return {'available': kwh is not None, 'kwh': kwh}
@@ -210,11 +221,11 @@ def _value(item, report, previous=None, now=None):
     if kind == 'grid_cost':
         cost = number(balance.get('grid_import_cost_eur'))
         return {'available': cost is not None, 'eur': cost, 'price_ct': number(balance.get('grid_import_price_ct')),
-                'partial': bool(balance.get('cost_partial'))}
+                'partial': bool(balance.get('grid_cost_partial', balance.get('cost_partial')))}
     if kind == 'grid_price':
         price = number(balance.get('grid_import_price_ct'))
         return {'available': price is not None, 'price_ct': price, 'eur': number(balance.get('grid_import_cost_eur')),
-                'partial': bool(balance.get('cost_partial'))}
+                'partial': bool(balance.get('grid_cost_partial', balance.get('cost_partial')))}
     if kind in ('battery_energy', 'battery_cost'):
         # Energy the house battery supplied to the consumers (whole home) and its cost at the
         # price of the stored energy.

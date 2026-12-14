@@ -30,6 +30,10 @@ FIELDS = frozenset({'target_soc', 'pv_target_soc', 'reserve_w', 'regulation_inte
     'window_start', 'window_end'})
 
 
+class BatteryMissing(ValueError):
+    """EOS has no battery under the configured resource."""
+
+
 class BackendError(ValueError):
     def __init__(self, message, *, reason, fields=()):
         super().__init__(message)

@@ -257,6 +257,7 @@
     "control.area_taken.vehicle": "E-Auto-Ladesteuerung freigegeben",
     "control.area_released.battery": "Speichersteuerung zurückgegeben",
     "control.area_released.vehicle": "E-Auto-Ladesteuerung zurückgegeben",
+    "control.state_changed": "Der Zustand der Steuerung hat sich geändert. Bitte erneut auswählen.",
     "control.take": "Steuerung übernehmen",
     "control.release": "Steuerung zurückgeben",
     "control.taken": "Steuerung freigegeben",

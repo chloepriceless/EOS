@@ -75,6 +75,10 @@ Profilgrenzen auflösbar bleiben. Eine unveränderte positive Nennleistung ist
 dabei keine Ladefreigabe. Beim Wiederverbinden werden die erkannten Ladegrenzen
 und anschließend das geplante Ladeziel erneut synchronisiert.
 
+Ein gelöschtes Ladeziel eines verbundenen Fahrzeugs mit Profil setzt die obere
+SoC-Grenze auf das technische Minimum des Profils statt auf 0 %. Eine Grenze
+darunter ergäbe eine leere SoC-Spanne, mit der EOS die gesamte Planung ablehnt.
+
 Die Kostenschätzung verwendet die `effective_*`-Kapazität und Wirkungsgrade aus
 EOS. Diese Profilwerte gelten am Referenzbetriebspunkt und sind eine Näherung,
 keine zeitaktuelle Messung der Verluste. Fehlen sie, wird keine Null-Effizienz
@@ -116,8 +120,19 @@ Die Energiezentrale begrenzt den Speicher auf diese Leistung, höchstens auf
 `battery_discharge_w`. Ist die Angabe von EOS noch nicht gelesen, gilt der Anteil von
 `battery_discharge_w`. Frühere Optimierer
 meinten mit demselben Faktor das Laden aus PV; dort begrenzt er die Entladung nicht.
+Ein Anteil von 1 schränkt nicht ein: Dann gilt allein `battery_discharge_w`. Auch der Anteil
+beim Netzladen (`FORCED_CHARGE`) und bei der Entladung ins Netz bezieht sich auf die Leistung,
+mit der EOS geplant hat (`max_charge_power_w`, `max_discharge_power_w`).
+Netzladen bleibt außerdem unter der Leistung, die EOS dem Wechselrichter dafür zugrunde legt
+(`max_grid_charge_power_dc_w`). Solange die Lösung zu einem neuen Plan noch nicht gelesen ist,
+gilt als Bezug der kleinere Wert aus bisheriger Angabe und lokaler Einstellung.
 Während der ausdrücklich erlaubten PV-Unterstützung des Fahrzeugs gilt weiter die
 eingestellte Entladeleistung.
+
+**Spitzenlast:** Ist für den Speicher in EOS `adapter_supports_peak_shaving` gesetzt, nennt jede
+Anweisung die Bezugsgrenze `peak_shaving_threshold_w`. Die Energiezentrale verringert dann das
+Netzladen bis zu dieser Grenze und deckt Bezug darüber in jedem Modus aus dem Speicher, soweit
+Ladestand und `battery_discharge_w` es zulassen.
 
 Anonymisierte Antworten eines echten Laufs mit zwei Speichern und zwei Fahrzeugen liegen
 in `tests/fixtures/eos/` (`solution_OHMRAKEL42.json`, `solution.json`,

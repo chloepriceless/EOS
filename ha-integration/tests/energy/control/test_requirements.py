@@ -43,7 +43,7 @@ class ControllerRequirements(ControllerCase):
         self.eos.plan.return_value = self.plan(now)
         self.ha.states.return_value = self.states(when=now)
         self.app.tick(now, 134)
-        self.box.charge.assert_called_once_with(7.9, self.box.read.return_value)
+        self.box.charge.assert_called_once_with(8.0, self.box.read.return_value)
         self.assertIsNone(self.app.snapshot(now)["vehicle_planning"])
 
     def test_vehicle_planning_distinguishes_sync_and_plan_wait_without_hiding_failures(self):
@@ -70,7 +70,7 @@ class ControllerRequirements(ControllerCase):
         self.app.set_armed(True)
         # An unchanged power report is still valid, but predates the previous command.
         for elapsed, factor, previous_amps, expected_amps in (
-                (0,.5,6,7.9),(20,.8,7.9,12.7),(40,.6,12.7,9.5)):
+                (0,.5,6,8.0),(20,.8,8.0,12.8),(40,.6,12.8,9.6)):
             now=NOW+timedelta(seconds=elapsed)
             self.eos.plan.return_value=self.plan(now,factor=factor)
             self.ha.states.return_value=self.states(when=now)

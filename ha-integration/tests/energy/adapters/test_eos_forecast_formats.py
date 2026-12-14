@@ -183,3 +183,22 @@ def test_without_a_usable_eos_timezone_the_start_keeps_its_own_offset(config):
     assert solution['start_solution_datetime'] == START.isoformat()
     with pytest.raises(SolutionStartUnknown, match='start is unknown'):
         fetch(rc4_solution(), health(START.astimezone(timezone.utc)), config)
+
+
+@pytest.mark.parametrize('start', [START, START.astimezone(timezone.utc)])
+def test_the_offset_of_the_start_does_not_choose_other_forecast_slots(start):
+    solution = rc4_solution()
+    # Equal prices cannot show the first slot; only the timezone of EOS can.
+    solution['parameters']['ems']['electricity_price_per_wh'] = [.0003] * (FIRST + 96)
+    solution['result']['electricity_price'] = [.0003] * 96
+    rows = forecast_rows(fetch(solution, health(start))[0], NOW)
+    assert rows[0]['solar'] == FIRST / SLOT_H
+
+
+def test_the_forecast_inputs_count_the_real_time_since_midnight_on_a_clock_change_day():
+    start = datetime(2026, 10, 25, 9, 30, tzinfo=timezone.utc)  # 10:30 in Madrid, after a repeated hour
+    solution = rc4_solution(offset=FIRST + 4)
+    solution['parameters']['ems']['electricity_price_per_wh'] = [.0003] * (FIRST + 100)
+    solution['result']['electricity_price'] = [.0003] * 96
+    rows = forecast_rows(fetch(solution, health(start))[0], start + timedelta(minutes=10))
+    assert rows[0]['solar'] == (FIRST + 4) / SLOT_H

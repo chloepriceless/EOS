@@ -31,7 +31,7 @@ class PowerRingRequirements(unittest.TestCase):
         values={**DEFAULTS,'pv_peak_w':16000,'battery_charge_w':4760,'battery_discharge_w':4000}
         reference=power_references(values,{'phases':1},WallboxFeatures(phase_switching=False))
         self.assertEqual(reference,{'solar':16000,'car':3680,'battery_charge':4760,'battery_discharge':4000})
-        self.assertEqual(power_references(values,{'phases':1},WallboxFeatures(phase_switching=True))['car'],11000)
+        self.assertEqual(power_references(values,{'phases':1},WallboxFeatures(phase_switching=True))['car'],11040)
 
     def test_invalid_visual_configuration_is_rejected(self):
         for changes in ({'pv_peak_w':0},{'pv_peak_w':float('nan')},{'heat_load_entity':'switch.wp'},{'heat_load_scale':'watts'}):

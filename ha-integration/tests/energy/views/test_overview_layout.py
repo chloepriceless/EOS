@@ -228,3 +228,24 @@ def test_pv_tomorrow_and_the_vehicle_tile():
     for raw in ({'id': 'vehicle', 'consumer': 'heat'}, {'id': 'vehicle'}, {'id': 'vehicle', 'consumer': 'car', 'period': 'day'}):
         with pytest.raises(BackendError):
             validate_layout([raw])
+
+
+def test_comparison_and_projection_of_unpriced_consumption_are_unavailable_instead_of_free():
+    layout = [{'id': 'cost_compare', 'period': 'month'}, {'id': 'cost_forecast', 'period': 'month'}]
+    cost = lambda **values: {'date': '2026-12-01', 'end': '2027-01-01', 'total': {'total': {'kwh': 10., **values}}}
+    unpriced, known = cost(cost_eur=0., cost_available=False), cost(cost_eur=40., cost_available=True)
+    now = datetime(2026, 12, 11, tzinfo=ZONE)
+    values = tile_values(layout, {'month': unpriced}, {'month': known}, now)
+    assert values['cost_compare:month:'] == {'available': False, 'eur': None, 'previous_eur': 40.}
+    assert values['cost_forecast:month:'] == {'available': False}
+    values = tile_values(layout, {'month': known}, {'month': unpriced}, now)
+    assert values['cost_compare:month:']['previous_eur'] is None
+    # A known cost of zero stays one, and a partly priced one says so.
+    values = tile_values(layout, {'month': cost(cost_eur=0., cost_available=True, cost_partial=True)}, {}, now)
+    assert values['cost_forecast:month:'] == {'available': True, 'eur': 0., 'so_far_eur': 0., 'estimated': True, 'partial': True}
+
+
+def test_grid_cost_is_partial_when_the_storage_charged_at_an_unknown_price():
+    balance = {'grid_import_cost_eur': 1., 'grid_import_price_ct': 30., 'cost_partial': False, 'grid_cost_partial': True}
+    values = tile_values([{'id': 'grid_cost', 'period': 'month'}, {'id': 'grid_price', 'period': 'month'}], {'month': {'balance': balance}})
+    assert values['grid_cost:month:']['partial'] is True and values['grid_price:month:']['partial'] is True

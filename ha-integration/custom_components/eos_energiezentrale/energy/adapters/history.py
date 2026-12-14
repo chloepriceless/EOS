@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 from datetime import timedelta
+from zoneinfo import ZoneInfo
 
 from ..model.domain import house_only
 from ..sdk.values import instant, number
@@ -27,10 +28,16 @@ def forecast_vehicle_resource(solution):
 def vehicle_forecast(rows,owner,resource):
     """Never expose a shared/foreign EV curve as this vehicle's prediction.
 
-    The native solution has one curve per EOS resource (``vehicles``), GENETIC a single one."""
+    The native solution has one curve per EOS resource (``vehicles``), GENETIC a single one.
+    ``fleet_car`` is the planned power of all vehicles of a row, which share its grid exchange and PV."""
     include=bool(owner) and owner==resource
-    return [{**{key:value for key,value in row.items() if key!='vehicles' and (include or key not in {'car','car_soc'})},
-             **row.get('vehicles',{}).get(resource,{})} for row in rows]
+    result=[]
+    for row in rows:
+        curves=row.get('vehicles',{})
+        fleet={'fleet_car':sum(number(curve.get('car')) or 0 for curve in curves.values())} if len(curves)>1 else {}
+        result.append({**{key:value for key,value in row.items() if key!='vehicles' and (include or key not in {'car','car_soc'})},
+                       **fleet,**curves.get(resource,{})})
+    return result
 
 
 def other_vehicles(rows,resource):
@@ -47,12 +54,17 @@ def forecast_offset(solution, ems, result, start, step):
     """Index of slot 0 in the forecast inputs.
 
     Older EOS versions start the inputs at slot 0. EOS 0.4.0rc4 (``first_slot_fraction``) starts
-    them at local midnight; on a clock change day the planned prices show the hour to use.
+    them at midnight of its timezone (``start_timezone``), whatever offset ``start`` carries. Without
+    that timezone the planned prices show the hour to use on a clock change day.
     """
     if "first_slot_fraction" not in solution:
         return 0
-    elapsed = start - start.replace(hour=0, minute=0, second=0, microsecond=0)
-    wall, per_hour = int(elapsed.total_seconds() // step), round(3600 / step)
+    zone = solution.get("start_timezone")
+    if zone:
+        start = start.astimezone(ZoneInfo(zone))
+    midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    # Real time since midnight: a day with a clock change has 23 or 25 hours.
+    wall, per_hour = int((start.timestamp() - midnight.timestamp()) // step), round(3600 / step)
     inputs, planned = ems.get("electricity_price_per_wh"), result.get("electricity_price")
     if isinstance(inputs, list) and isinstance(planned, list) and planned:
         for offset in (wall, wall - per_hour, wall + per_hour, 0):

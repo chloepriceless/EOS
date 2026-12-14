@@ -99,7 +99,7 @@ export function profileOf(report: Report | null, period: Period, key: string): P
 
 export function createUsageCharts(text: UsageText, host: { readonly t: (key: string) => string; readonly decimal: (value: number, digits?: number) => string; readonly locale: () => string }, zone: () => string | undefined) {
   const { t, decimal } = host
-  const { energy, money, costWithPrice } = text
+  const { energy, money, plusMoney, costWithPrice } = text
 
   const labelsOf = (slots: readonly Slot[], step: number, viewport: Viewport) => {
     const every = Math.max(1, Math.ceil(slots.length / (viewport.width < 600 ? 5 : 10)))
@@ -111,7 +111,7 @@ export function createUsageCharts(text: UsageText, host: { readonly t: (key: str
     .map(([source, item]) => `${t(`billing.${source}`)}: ${energy(item?.kwh ?? 0)} · ${costWithPrice(item)}`).join('\n')}`
   const gridTooltip = (row: BalanceBin, slot: Slot) => {
     const amounts = isNumber(row.grid_import_eur) ? ` (${money(row.grid_import_eur)}${row.cost_partial ? ` ${t('billing.known_portion')}` : ''})` : ''
-    const credit = isNumber(row.export_eur) ? ` (+${money(row.export_eur)})` : ''
+    const credit = isNumber(row.export_eur) ? ` (${plusMoney(row.export_eur)})` : ''
     return `${slot.label} · ${t('usage.import')} ${energy(row.grid_import_kwh ?? 0)}${amounts} · ${t('usage.feed_in')} ${energy(row.export_kwh ?? 0)}${credit}`
   }
   const parts = <K extends string>(values: Readonly<Partial<Record<K, number>>> | undefined, names: readonly (readonly [K, string])[]) =>
@@ -171,14 +171,14 @@ export function createUsageCharts(text: UsageText, host: { readonly t: (key: str
     }
   }
 
-  /** Grid import above zero and feed-in below, as energy or its cost and credit. */
+  /** Grid import above zero and feed-in below, as energy or its cost and credit; negative prices swap the side. */
   function grid(rows: readonly BalanceBin[], slots: readonly Slot[], cost: boolean, viewport: Viewport): ChartModel | null {
     if (!rows.length) return null
     const width = chartWidth(viewport)
-    const up = (row: BalanceBin) => Math.max(0, (cost ? row.grid_import_eur : row.grid_import_kwh) ?? 0)
-    const down = (row: BalanceBin) => Math.max(0, (cost ? row.export_eur : row.export_kwh) ?? 0)
-    const maximum = Math.max(0.01, ...rows.map(up))
-    const minimum = -Math.max(0.01, ...rows.map(down))
+    const bought = (row: BalanceBin) => (cost ? row.grid_import_eur : row.grid_import_kwh) ?? 0
+    const sold = (row: BalanceBin) => -((cost ? row.export_eur : row.export_kwh) ?? 0)
+    const maximum = Math.max(0.01, ...rows.map(row => Math.max(0, bought(row)) + Math.max(0, sold(row))))
+    const minimum = Math.min(-0.01, ...rows.map(row => Math.min(0, bought(row)) + Math.min(0, sold(row))))
     const span = maximum - minimum
     const plot = HEIGHT - TOP - BOTTOM
     const y = (value: number) => TOP + ((maximum - value) / span) * plot
@@ -196,13 +196,17 @@ export function createUsageCharts(text: UsageText, host: { readonly t: (key: str
         const row = rows.find(item => item.time === slot.key)
         if (!row) return []
         const x = LEFT + (index + 0.5) * step
+        const bar = (from: number, to: number, color: string): Shape =>
+          ({ x: x - barWidth / 2, y: Math.min(y(from), y(to)), width: barWidth, height: Math.abs(y(from) - y(to)), color })
+        // Both on one side of zero are stacked.
+        const base = bought(row) * sold(row) > 0 ? bought(row) : 0
         return [{
           date: slot.date,
           tooltip: gridTooltip(row, slot),
           title: true,
           shapes: [
-            { x: x - barWidth / 2, y: y(up(row)), width: barWidth, height: Math.max(0, y(0) - y(up(row))), color: SOURCE_COLORS.grid },
-            { x: x - barWidth / 2, y: y(0), width: barWidth, height: Math.max(0, y(-down(row)) - y(0)), color: SOURCE_COLORS.pv },
+            bar(0, bought(row), SOURCE_COLORS.grid),
+            bar(base, base + sold(row), SOURCE_COLORS.pv),
           ],
           hit: { x: x - step / 2, y: TOP, width: step, height: plot },
         }]

@@ -224,3 +224,13 @@ def test_stored_curves_survive_a_restart_and_invalid_ones_are_dropped():
             db.execute("INSERT OR REPLACE INTO meta VALUES ('effective',?)", (json.dumps(broken),))
         db.close()
         assert 'curves' not in Accounting(directory, ZoneInfo('Europe/Berlin')).effective()
+
+
+def test_a_constant_efficiency_of_the_profile_adjustment_replaces_its_curve_like_in_eos():
+    battery = {**BATTERY, 'profile_adjustment': {**(BATTERY.get('profile_adjustment') or {}), 'charge_efficiency': .8}}
+    values = accounting_values(FakeEOS(battery=battery))
+    inverter = values['curves']['inverter']['charge']
+    for watts in (500, 2500):
+        assert efficiency(values, 'charge', watts) == pytest.approx(.8 * lookup(inverter, watts / 5000))
+    # The other direction keeps the curve of the profile.
+    assert values['curves']['battery']['discharge'] == accounting_values(FakeEOS())['curves']['battery']['discharge']

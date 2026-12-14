@@ -217,10 +217,9 @@ class DeyeModbus(BatteryDriver):
                     demand=command.net_demand_w
                 else:
                     raise ModbusError('Common grid demand required when local meter is not selected')
+                # The support required by a vehicle is only checked above: before the vehicle
+                # draws power, discharging for it would export to the grid.
                 target=max(-charge,min(discharge,demand))
-                # Before the EV starts, reserve its already calculated deficit.
-                if command.required_discharge_w:
-                    target=max(target,min(discharge,command.required_discharge_w))
             rate=trunc(target/12)  # 0.1% of the verified 12 kW rating; toward zero.
             self.owns_remote=True
             self.connection.write(1101,[300])

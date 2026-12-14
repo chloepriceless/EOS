@@ -6,7 +6,7 @@ latest start that still reaches the goal with a reserve. Before that start only 
 charge, which is free and also shortens the remaining charge. From that start the vehicle charges
 with full power until the goal is reached, even without a ready EOS plan.
 """
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 # Time before the departure the goal should be reached anyway.
 BUFFER_S = 1800
@@ -31,7 +31,9 @@ def latest_start(soc, target, capacity_wh, efficiency, power_w, departure):
         return None
     efficiency = efficiency if efficiency and 0 < efficiency <= 1 else 1.
     energy_wh = (target - soc) / 100 * capacity_wh / efficiency
-    return departure - timedelta(seconds=energy_wh / power_w * 3600 * MARGIN + BUFFER_S)
+    # In UTC: local times skip or repeat an hour when the clocks change.
+    start = departure.astimezone(timezone.utc) - timedelta(seconds=energy_wh / power_w * 3600 * MARGIN + BUFFER_S)
+    return start.astimezone(departure.tzinfo)
 
 
 class LateCharging:

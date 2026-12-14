@@ -2,6 +2,7 @@
 from datetime import timedelta
 from http.client import HTTPException
 import logging
+from math import ceil
 from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -12,7 +13,7 @@ from ..eos.battery_profile import (
     accounting_values, confirmed, limits_patch, matches, profiled, updated_collection,
 )
 from ..eos.efficiency_curves import CurveError, battery_curves, inverter_curves
-from ..sdk.failures import BackendError, SolutionStartUnknown
+from ..sdk.failures import BatteryMissing, BackendError, SolutionStartUnknown
 from ..sdk.http import base_url, configuration_lock, request, set_backend_timeout
 from ..sdk.values import instant, number
 from .native_forecast import ALGORITHM, FORECAST_HOURS, OUTLOOK, OUTLOOK_HOLD, frame
@@ -154,7 +155,9 @@ class EOS:
             zone = self.timezone()
             if (start.astimezone(zone) if zone is not None else start).hour != solution.get("start_hour"):
                 raise SolutionStartUnknown("EOS solution start is unknown")
-            solution = {**solution, "start_solution_datetime": start.isoformat()}
+            solution = {**solution, "start_solution_datetime": start.isoformat(),
+                        # The forecast inputs start at midnight of this zone, see history.forecast_offset.
+                        "start_timezone": zone.key if zone is not None else None}
         return solution
 
     def health(self):
@@ -209,17 +212,24 @@ class EOS:
             if value is not None and -10 <= value <= 10:
                 return {"constant_ct": value*100}
         # EOS prediction values use currency/Wh; preserve sign and interval bounds.
-        query = urlencode({"key":"feed_in_tariff_wh", "start_datetime":(now-timedelta(hours=1)).isoformat(),
+        # Missing values arrive as null: they end the interval before them.
+        query = urlencode({"key":"feed_in_tariff_wh", "processing":"raw", "dropna":"false", "start_datetime":(now-timedelta(hours=1)).isoformat(),
                            "end_datetime":(now+timedelta(hours=24)).isoformat()})
         response = request(self.url + "/v1/prediction/series?" + query)
         data = response.get("data") if isinstance(response, dict) else None
         if not isinstance(data, dict):
             raise ValueError("Feed-in tariff is not ready")
-        points = sorted((instant(stamp),number(value)) for stamp,value in data.items()
-                        if instant(stamp) is not None and number(value) is not None)
+        points = sorted(((instant(stamp),number(value)) for stamp,value in data.items()
+                         if instant(stamp) is not None), key=lambda point: point[0])
+        # A price holds for one step of the series, at most an hour; it never fills a gap.
+        steps = [following[0]-point[0] for point,following in zip(points,points[1:]) if following[0]>point[0]]
+        cadence = min([timedelta(hours=1),*steps])
         rows = []
         for index,(stamp,value) in enumerate(points):
-            end = min(stamp+timedelta(hours=1),points[index+1][0]) if index+1<len(points) else stamp+timedelta(minutes=15)
+            if value is None:
+                continue
+            end = (min(stamp+cadence,points[index+1][0]) if index+1<len(points)
+                   else stamp+min(cadence,timedelta(minutes=15)))
             price = value*100000
             if -1000 <= price <= 1000 and end>stamp:
                 rows.append({"time":stamp.isoformat(),"end":end.isoformat(),"price_ct":price})
@@ -229,9 +239,9 @@ class EOS:
 
     def battery_accounting(self, resource):
         configuration = request(self.url + "/v1/config")
-        battery = configuration.get("devices", {}).get("batteries", {}).get(resource)
+        battery = (configuration.get("devices", {}).get("batteries") or {}).get(resource)
         if not isinstance(battery, dict):
-            raise ValueError("Stationary battery configuration missing")
+            raise BatteryMissing("Stationary battery configuration missing")
         values = accounting_values(battery)
         values["curves"], values["curves_reason"] = self.efficiency_curves(configuration, resource, battery)
         return values
@@ -249,7 +259,8 @@ class EOS:
         if not profiled(battery) or not isinstance(battery.get("battery_profile"), str):
             return None, "no_battery_profile"
         try:
-            curves = {"battery": battery_curves(self.profile("battery", battery["battery_profile"])), "inverter": None}
+            curves = {"battery": battery_curves(self.profile("battery", battery["battery_profile"]),
+                                                battery.get("profile_adjustment")), "inverter": None}
         except HTTPError as error:
             return None, "profile_api_missing" if error.code == 404 else "battery_profile_unavailable"
         except CurveError:
@@ -393,13 +404,35 @@ class EOS:
         with self._configuration_lock:
             self._set_vehicle_goal(resource, target, departure)
 
+    def _cleared_maximum(self, vehicle):
+        """Highest SoC [%] without a goal: no charging, but never an empty SoC range.
+
+        EOS refuses to plan when a maximum lies below the technical minimum of the profile.
+        """
+        if not profiled(vehicle) or not isinstance(vehicle.get("battery_profile"), str):
+            return 0
+        rates = vehicle.get("charge_rates")
+        if rates is not None and not any(rates):
+            return 100  # Already disabled by its rates, see set_vehicle_charging_limits.
+        try:
+            profile = self.profile("battery", vehicle["battery_profile"])
+        except CurveError:
+            return 0
+        except HTTPError as error:
+            if error.code == 404:
+                return 0
+            raise
+        technical = number(profile.get("technical_min_soc_percent")) if isinstance(profile, dict) else None
+        return ceil(technical) if technical is not None and 0 < technical < 100 else 0
+
     def _set_vehicle_goal(self, resource, target, departure):
         configuration = request(self.url + "/v1/config")
         vehicles = configured_vehicles(configuration)
         if not isinstance(vehicles, dict) or not isinstance(vehicles.get(resource), dict):
             raise BackendError("Fahrzeug fehlt in EOS", reason='resource_missing')
         current = vehicles[resource]
-        desired = {"min_soc_percentage": target, "max_soc_percentage": target,
+        maximum = target or self._cleared_maximum(current)
+        desired = {"min_soc_percentage": target, "max_soc_percentage": maximum,
                    "min_soc_deadline_datetime": departure.isoformat() if departure else None}
         if departure is None:
             desired["min_soc_max_duration_h"] = None
@@ -408,7 +441,7 @@ class EOS:
         updated = updated_collection(vehicles,resource,desired)
         request(self.url + "/v1/config/devices/electric_vehicles", method="PUT", payload=updated)
         confirmed = request(self.url + "/v1/config")["devices"]["electric_vehicles"][resource]
-        if (confirmed.get("min_soc_percentage") != target or confirmed.get("max_soc_percentage") != target
+        if (confirmed.get("min_soc_percentage") != target or confirmed.get("max_soc_percentage") != maximum
                 or instant(confirmed.get("min_soc_deadline_datetime")) != departure
                 or (departure is None and confirmed.get("min_soc_max_duration_h") is not None)):
             raise BackendError("EOS hat das Ladeziel nicht bestätigt", reason='goal_unconfirmed', fields=desired.keys())

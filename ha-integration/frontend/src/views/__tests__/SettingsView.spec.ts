@@ -70,13 +70,47 @@ describe('settings', () => {
     await set('battery_pv_support', false)
     expect(text('#savebar b')).toBe(messages['settings.changes']!.replace('{count}', '2'))
     await click('#savebar .btn.primary')
-    expect(calls).toContainEqual(['settings', {
-      battery_min_soc: 15, battery_max_soc: 90, reserve_w: 100, regulation_interval_s: 10, battery_pv_min_soc: 30, battery_pv_wait_s: 60, battery_pv_surplus_w: 500,
-      battery_pv_support: false, battery_pv_start: false, holiday_catholic: true, holiday_state: 'BY', holiday_locality: 'augsburg',
-    }])
+    expect(calls).toContainEqual(['settings', { battery_min_soc: 15, battery_pv_support: false }])
     expect(page.toasts).toEqual([messages['settings.saved']])
     expect(refresh).toHaveBeenCalled()
     expect($('#savebar')).toBeNull()
+  })
+
+  it('never send an unedited limit that changed in Home Assistant meanwhile', async () => {
+    const { set, click, calls, page, context } = open()
+    await flush()
+    await set('holiday_state', 'SN')
+    context.snapshot = { ...context.snapshot, settings: { ...settings, battery_min_soc: 50 } } as PanelSnapshot
+    page.refresh()
+    await flush()
+    await click('#savebar .btn.primary')
+    expect(calls).toContainEqual(['settings', { holiday_state: 'SN', holiday_locality: '' }])
+  })
+
+  it('hand the current storage limits over to EOS with the first save', async () => {
+    const { set, click, calls, page, context } = open({ battery_limits_status: 'unmanaged' })
+    await flush()
+    await set('battery_max_soc', '85')
+    context.snapshot = { ...context.snapshot, settings: { ...settings, battery_min_soc: 50 } } as PanelSnapshot
+    page.refresh()
+    await flush()
+    await click('#savebar .btn.primary')
+    expect(calls).toContainEqual(['settings', { battery_min_soc: 50, battery_max_soc: 85 }])
+  })
+
+  it('require a price when the manual PV price is selected without one', async () => {
+    const { input, set, click, calls, $ } = open({}, { request: (action, values) => (action === 'accounting' && values['period'] ? { ...costs, pv_price_ct: null } : {}) })
+    await flush()
+    await click('[data-section="costs"]')
+    expect(input('pv_price_ct').value).toBe('')
+    await set('pv_price_source', 'manual')
+    const writes = () => calls.filter(([action, values]) => action === 'accounting' && values['settings'])
+    await click('#savebar .btn.primary')
+    expect(writes()).toEqual([])
+    expect($('[name="pv_price_ct"]')?.closest('label')?.className).toContain('invalid')
+    await set('pv_price_ct', '0')
+    await click('#savebar .btn.primary')
+    expect((writes()[0]?.[1]['settings'] as Record<string, unknown>)['pv_price_ct']).toBe(0)
   })
 
   it('mark the fields the backend rejected and show the first one', async () => {
@@ -313,6 +347,20 @@ describe('control areas', () => {
     expect(calls).toContainEqual(['control', { battery: true }])
     expect(text('#control-result')).toBe(messages['control.area_taken.battery'])
     expect(refresh).toHaveBeenCalled()
+  })
+
+  it('ask again instead of reversing an action whose state changed meanwhile', async () => {
+    const control = (enabled: boolean) => ({ vehicle: { available: true, enabled, release_pending: false } })
+    const { $, text, click, calls, page, context, messages } = open({ control: control(true) })
+    await flush()
+    await click('[data-section="system"]')
+    await click('[data-control-area="vehicle"] [data-area-action="toggle"]')
+    context.snapshot = { ...context.snapshot, control: control(false) } as PanelSnapshot
+    page.refresh()
+    await flush()
+    expect($('[data-control-area="vehicle"] [data-area-action="confirm"]')).toBeNull()
+    expect(text('#control-result')).toBe(messages['control.state_changed'])
+    expect(calls.some(([action]) => action === 'control')).toBe(false)
   })
 
   it('wait for the settings before any change', async () => {

@@ -119,8 +119,8 @@ def test_a_wallbox_without_phase_switching_gets_its_own_reading_with_the_command
         case.app.tick(now, offset)
     amps, state = case.box.charge.call_args.args
     assert state == reading and state.phases == 3
-    # Calculated for the one phase the vehicle uses: 16 A on one phase.
-    assert amps == 16 and case.app.commanded_car_w == 16 * 230
+    # Half of the power EOS plans with for this vehicle: 16 A on the one phase it uses.
+    assert amps == 8 and case.app.commanded_car_w == 8 * 230
     case.box.phase.assert_not_called()
 
 

@@ -2,6 +2,8 @@
 from ..sdk.states import reading
 from ..sdk.contracts import WallboxFeatures
 from ..sdk.values import number, instant
+from ..vehicles.limits import VEHICLE_MAX_W
+from .charge import pv_surplus_w
 
 
 def heat_utilization(states,options,now):
@@ -22,7 +24,7 @@ def power_references(options,live,features):
     if options.get("max_phases", 3) == 1 and phases in (1, 3):
         phases = 1
     current = number(options.get("max_current_a",16))
-    car = min(11000,current*230*phases) if current is not None and phases in (1,3) else None
+    car = min(VEHICLE_MAX_W,current*230*phases) if current is not None and phases in (1,3) else None
     if isinstance(features,WallboxFeatures) and features.optional_connection:
         car = live.get('effective_charge_power_w')
     return {"solar":options.get("pv_peak_w",10000),"car":car,
@@ -203,8 +205,10 @@ BATTERY_IDLE_W = 150
 
 
 def battery_effect(rows, start, stop):
-    """What the battery does according to the forecast between start and stop: charge_pv, charge_grid, discharge or hold."""
-    weights = power = solar = 0.
+    """What the battery does according to the forecast between start and stop: charge_pv, charge_grid, discharge or hold.
+
+    Only PV beyond the house load can charge the battery."""
+    weights = power = surplus = 0.
     for row in rows or []:
         begin, end = instant(row.get('time')), instant(row.get('end'))
         battery = number(row.get('battery'))
@@ -215,12 +219,12 @@ def battery_effect(rows, start, stop):
             continue
         weights += overlap
         power += battery * overlap
-        solar += (number(row.get('solar')) or 0.) * overlap
+        surplus += (pv_surplus_w(row) or 0.) * overlap
     if not weights:
         return None
-    power, solar = power / weights, solar / weights
+    power, surplus = power / weights, surplus / weights
     if power > BATTERY_IDLE_W:
-        return 'charge_pv' if solar >= power * .8 else 'charge_grid'
+        return 'charge_pv' if surplus >= power * .8 else 'charge_grid'
     return 'discharge' if power < -BATTERY_IDLE_W else 'hold'
 
 

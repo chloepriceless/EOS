@@ -27,10 +27,12 @@ class Fronius(BatteryDriver):
         self.ha = ha
         self.ids = entities(self.defaults, params)
         self.pending_limits = {}
+        self.confirmed_mode = None
         self.features = BatteryFeatures(grid_discharge=bool(self.ids["grid_discharge"]))
 
     def _read(self, states, now):
         self._source_problems={}
+        self.confirmed_mode = None
         return BatteryReading(entity_reading(self,states,now,'soc','soc',120,('battery_soc',)),
                               entity_reading(self,states,now,'charge_power','power',120,('battery_charge',)),
                               entity_reading(self,states,now,'discharge_power','power',120,('battery_discharge',)),
@@ -43,9 +45,15 @@ class Fronius(BatteryDriver):
     def _release(self, states):
         self._operation_context={'stage':'write_confirmation','parameter':'mode'}
         self.pending_limits.clear()
-        if states.get(self.ids["mode"], {}).get("state") != "Auto":
+        if self.current_mode(states) != "Auto":
             self.ha.set(self.ids["mode"], "Auto")
             confirmed_state(self.ha, self.ids["mode"], lambda row: row.get("state") == "Auto")
+            self.confirmed_mode = "Auto"
+
+    def current_mode(self, states):
+        """The mode confirmed since the last reading, e.g. the neutral step of a storage group;
+        the snapshot of the cycle was taken before it."""
+        return self.confirmed_mode or states.get(self.ids["mode"], {}).get("state")
 
     @plugin_operation('apply')
     def _apply(self, command, states):
@@ -59,10 +67,11 @@ class Fronius(BatteryDriver):
         if any(not self.ids[key] for key, _ in limits):
             self._operation_context={'stage':'control_configuration','parameter':next(key for key,_ in limits if not self.ids[key])}
             raise ValueError("Fronius-Leistungsentität fehlt")
-        if states.get(mode_id, {}).get("state") != mode:
+        if self.current_mode(states) != mode:
             self._operation_context={'stage':'write_confirmation','parameter':'mode'}
             self.ha.set(mode_id, mode)
             confirmed_state(self.ha, mode_id, lambda row: row.get("state") == mode)
+            self.confirmed_mode = mode
         for key, watts in limits:
             self._operation_context={'stage':'control_state','parameter':key}
             entity = self.ids[key]

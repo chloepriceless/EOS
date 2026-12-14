@@ -46,9 +46,16 @@ def checked_curve(document, axis):
     return {'x': x, 'y': y, 'mode': 'linear' if interpolation == 'linear' else 'nearest'}
 
 
-def battery_curves(profile):
-    return {direction: checked_curve(profile.get(direction + '_efficiency') if isinstance(profile, dict) else None,
-                                     'c_rate') for direction in DIRECTIONS}
+def battery_curves(profile, adjustment=None):
+    """Curves of a battery profile; like in EOS a constant efficiency of the adjustment replaces its curve."""
+    result = {}
+    for direction in DIRECTIONS:
+        key = direction + '_efficiency'
+        constant = adjustment.get(key) if isinstance(adjustment, dict) else None
+        document = ({'c_rate': [0.], 'efficiency': [constant]} if constant is not None
+                    else profile.get(key) if isinstance(profile, dict) else None)
+        result[direction] = checked_curve(document, 'c_rate')
+    return result
 
 
 def inverter_curves(profile, nominal_power_w):

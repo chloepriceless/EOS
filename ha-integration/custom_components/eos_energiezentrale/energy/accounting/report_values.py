@@ -83,6 +83,18 @@ def _ratio(numerator, denominator, scale=100):
     return numerator / denominator * scale if denominator > 1e-9 else None
 
 
+def _priced(kwh, unknown):
+    """Whether a cost can be stated: no energy, or at least a part of it has a known price."""
+    return kwh <= 1e-9 or kwh - unknown > max(1e-12, kwh * 1e-9)
+
+
+def _self_savings(kwh, known_kwh, cost, grid_price_ct):
+    """Grid cost avoided by self-supplied energy; energy without a known cost saves nothing known."""
+    if grid_price_ct is None or not _priced(kwh, kwh - known_kwh):
+        return None
+    return known_kwh * grid_price_ct / 100 - cost
+
+
 # Where PV energy went, and how the consumption PV did not cover was supplied.
 PV_FLOWS = ('house', 'car', 'heat', 'storage', 'export')
 PV_GAPS = ('battery_pv', 'battery_grid', 'battery_unknown', 'grid', 'unknown')
@@ -145,13 +157,14 @@ def balance_values(report, consumers=('house', 'heat', 'car')):
     base_days = report.get('base_days') or 0
     base_values = base_price_values(report)
     base = base_values['base_eur']
-    savings = self_kwh * grid_price / 100 - self_cost if grid_price is not None else None
+    savings = _self_savings(self_kwh, self_known, self_cost, grid_price)
     bins = {}
     for key, field in ((EXPORT, 'export_kwh'), (STORAGE, 'storage_kwh'), *((key, 'consumption_kwh') for key in consumers)):
         for row in entries.get(key, {}).get('bins', []):
             target = bins.setdefault(row['time'], {'time':row['time'], 'consumption_kwh':0., 'export_kwh':0.,
                                                    'storage_kwh':0., 'grid_import_kwh':0., 'grid_import_eur':0.,
                                                    'export_eur':0., 'cost_partial':False, 'pv_kwh':0.,
+                                                   'grid_import_unknown_kwh':0., 'export_unknown_kwh':0.,
                                                    'pv_direct_kwh':0., 'pv_storage_kwh':0., 'pv_export_kwh':0.,
                                                    'pv_flow':dict.fromkeys(PV_FLOWS, 0.), 'pv_gap':dict.fromkeys(PV_GAPS, 0.)})
             target[field] += row.get('kwh', 0)
@@ -162,6 +175,7 @@ def balance_values(report, consumers=('house', 'heat', 'car')):
             else:
                 target['grid_import_kwh'] += grid.get('kwh', 0)
                 target['grid_import_eur'] += grid.get('cost_eur', 0)
+            target['export_unknown_kwh' if key == EXPORT else 'grid_import_unknown_kwh'] += grid.get('cost_unknown_kwh', 0)
             target['cost_partial'] = target['cost_partial'] or grid.get('cost_unknown_kwh', 0) > .0001
             # PV production of the bin by its use: consumed directly, stored or fed in.
             pv = (row.get('sources', {}).get('pv') or {}).get('kwh', 0)
@@ -172,7 +186,10 @@ def balance_values(report, consumers=('house', 'heat', 'car')):
     unknown = used['cost_unknown_kwh'] + export['cost_unknown_kwh']
     storage_grid = storage['sources']['grid']
     import_cost = source['grid']['cost_eur'] + storage_grid['cost_eur']
-    import_known = grid_known + storage_grid['kwh'] - storage_grid['cost_unknown_kwh']
+    import_kwh = source['grid']['kwh'] + storage_grid['kwh']
+    import_unknown = source['grid']['cost_unknown_kwh'] + storage_grid['cost_unknown_kwh']
+    import_known = import_kwh - import_unknown
+    import_available = _priced(import_kwh, import_unknown)
     pv_export = export['sources']['pv']['kwh']
     flow_total, gap_total = pv_flow_totals(totals, consumers)
     pv_use = {key: {'kwh': value, 'share_percent': _ratio(value, pv_kwh)} for key, value in
@@ -181,16 +198,18 @@ def balance_values(report, consumers=('house', 'heat', 'car')):
         'consumption_kwh': used['kwh'], 'self_kwh': self_kwh, 'own_kwh': own_kwh,
         'unknown_source_kwh': source['unknown']['kwh'],
         'autarky_percent': _ratio(own_kwh, used['kwh'] - source['unknown']['kwh']),
-        'grid_kwh': source['grid']['kwh'], 'grid_import_kwh': source['grid']['kwh'] + storage['sources']['grid']['kwh'],
+        'grid_kwh': source['grid']['kwh'], 'grid_import_kwh': import_kwh,
         'grid_cost_eur': source['grid']['cost_eur'], 'grid_price_ct': grid_price,
         'self_cost_eur': self_cost, 'self_price_ct': _ratio(self_cost, self_known),
         'pv_kwh': pv_kwh, 'pv_direct_kwh': source['pv']['kwh'], 'pv_storage_kwh': storage['sources']['pv']['kwh'],
-        'export_kwh': export['kwh'], 'export_eur': export['cost_eur'], 'feed_in_price_ct': feed_in_price,
+        'export_kwh': export['kwh'], 'export_eur': export['cost_eur'],
+        'export_available': _priced(export['kwh'], export['cost_unknown_kwh']), 'feed_in_price_ct': feed_in_price,
         'self_consumption_percent': _ratio(pv_kwh - pv_export, pv_kwh), 'pv_export_kwh': pv_export, 'pv_use': pv_use,
-        'storage_grid_kwh': storage_grid['kwh'], 'grid_import_cost_eur': import_cost,
+        'storage_grid_kwh': storage_grid['kwh'], 'grid_import_cost_eur': import_cost if import_available else None,
+        'grid_cost_partial': import_unknown > .0001, 'grid_balance_partial': import_unknown + export['cost_unknown_kwh'] > .0001,
         'pv_flow': flow_total, 'pv_gap': gap_total,
         'grid_import_price_ct': _ratio(import_cost, import_known),
-        'grid_balance_eur': import_cost + base - export['cost_eur'], 'total_cost_eur': used['cost_eur'] + base,
+        'grid_balance_eur': import_cost + base - export['cost_eur'] if import_available else None, 'total_cost_eur': used['cost_eur'] + base,
         'base_days': base_days, 'base_price_eur_month': base_month, **base_values,
         'cost_eur': used['cost_eur'], 'savings_eur': savings, 'net_eur': used['cost_eur'] + base - export['cost_eur'],
         'cost_partial': unknown > .0001, 'estimated': used.get('estimated_kwh', 0) + export.get('estimated_kwh', 0) > 0,
@@ -244,7 +263,7 @@ def consumer_view(entry, balance, period, days, car=False):
     self_known = self_kwh - pv['cost_unknown_kwh'] - battery['cost_unknown_kwh']
     # Savings compare the self-supplied energy with the period's average grid price.
     reference = balance.get('grid_price_ct')
-    savings = self_kwh * reference / 100 - self_cost if reference is not None and self_kwh > 0 else None
+    savings = _self_savings(self_kwh, self_known, self_cost, reference) if self_kwh > 0 else None
     per_day = period != 'day' and days > 1
     view = {
         'kwh': kwh, 'self_kwh': self_kwh, 'own_kwh': own_kwh, 'self_percent': _ratio(own_kwh, kwh - unknown['kwh']),
@@ -308,13 +327,13 @@ def grid_facts(balance, period):
     unit = UNITS.get(period, 'hour')
     bins = balance['bins']
     facts = []
-    for fact, field, price in (('max_export', 'export_kwh', 'feed_in_price_ct'),
-                               ('max_import', 'grid_import_kwh', 'grid_import_price_ct')):
+    for fact, field, cost, missing in (('max_export', 'export_kwh', 'export_eur', 'export_unknown_kwh'),
+                                       ('max_import', 'grid_import_kwh', 'grid_import_eur', 'grid_import_unknown_kwh')):
         row = max(bins, key=lambda item: item[field], default=None)
         if row is not None and row[field] > NOTABLE_KWH:
-            rate = balance[price]
             facts.append({'id': fact, 'time': row['time'], 'unit': unit, 'kwh': row[field],
-                          'eur': row[field] * rate / 100 if rate is not None else None})
+                          'eur': row[cost] if _priced(row[field], row[missing]) else None,
+                          **({'cost_partial': True} if row[missing] > .0001 else {})})
     days = balance['base_days']
     if facts and period != 'day' and days > 1:
         facts.append({'id': 'grid_per_day', 'export_kwh': balance['export_kwh'] / days,
@@ -335,7 +354,8 @@ def view_values(result, consumers):
     total['facts'] = [{'id': 'consumer', 'key': key, 'kwh': views[key]['kwh'], 'self_percent': views[key]['self_percent'],
                        'cost_eur': views[key]['cost_eur'], 'cost_available': views[key]['cost_available']}
                       for key in consumers if key in views]
-    total['facts'].append({'id': 'export', 'kwh': balance['export_kwh'], 'eur': balance['export_eur']})
+    total['facts'].append({'id': 'export', 'kwh': balance['export_kwh'],
+                           'eur': balance['export_eur'] if balance['export_available'] else None})
     views['total'] = total
     views['grid'] = {'facts': grid_facts(balance, period)}
     views['pv'] = {'facts': pv_facts(balance, period)}

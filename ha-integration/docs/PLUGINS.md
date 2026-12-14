@@ -1169,6 +1169,7 @@ Optional ist `_hold(self, amps, state)`: Die Regelung ruft es auf, wenn eine bes
 Ladefreigabe mit unverändertem Strom weiterläuft und deshalb kein `_charge` folgt.
 Standardmäßig sendet es nichts; ein Plugin kann damit etwa ein Fahrzeug neu starten,
 das trotz Freigabe von selbst aufgehört hat (siehe go-e `simulate_unplugging`).
+Es erhöht dann `self.restarts`, damit die Regelung die Leistung neu reserviert.
 Ebenfalls optional ist `idle_reason(self)` ohne Geräteabfrage: Es erklärt, warum ein
 freigegebenes, angeschlossenes Fahrzeug keinen Strom aufnimmt, mit einer festen Ursache
 aus `energy/sdk/failures.py` (`IDLE_REASONS`) oder `None`. Die Energiezentrale nutzt

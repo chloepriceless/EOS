@@ -106,3 +106,13 @@ def test_current_hour_without_hourly_weather_shows_the_current_weather():
     assert pv_hours(forecast(), weather(), NOW, ZONE, current)[0]['condition'] == 'sunny'
     assert pv_hours(forecast(), later, NOW, ZONE, {'condition': 'unknown'})[0]['condition'] is None
     assert pv_hours(forecast(), later, NOW, ZONE)[1]['condition'] == 'sunny'
+
+
+def test_pv_used_by_the_house_does_not_count_as_charging_the_battery():
+    from custom_components.eos_energiezentrale.energy.views.presentation import battery_effect
+    rows = [{**slot(0), 'solar': 1000, 'house_total': 1000, 'battery': 1000, 'grid': 1000, 'price': 24}]
+    assert battery_effect(rows, NOW, NOW + timedelta(hours=1)) == 'charge_grid'
+    assert [item['id'] for item in pv_effects({'forecast': rows}, NOW)] == ['battery_grid']
+    rows[0].update(solar=2000, grid=0)
+    assert battery_effect(rows, NOW, NOW + timedelta(hours=1)) == 'charge_pv'
+    assert pv_effects({'forecast': rows}, NOW) == []

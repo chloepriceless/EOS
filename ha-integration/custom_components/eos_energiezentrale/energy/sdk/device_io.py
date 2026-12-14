@@ -1,7 +1,9 @@
 """Restricted HA entity commands and confirmation shared by plugins."""
+from datetime import datetime, timezone
 from time import monotonic, sleep
 from .states import ENTITY
 from .failures import PluginParameterError
+from .values import instant
 
 class ScopedHardwareAdapter:
     """Expose only the configured entity IDs to a trusted hardware plugin.
@@ -57,6 +59,48 @@ class DeviceConfirmationError(ValueError):
     def __init__(self, entity):
         super().__init__(f"Device state not confirmed: {entity}")
         self.entity = entity
+
+
+# An "off" reported this long after switching on is the result, no longer the state before it.
+START_REPORT_S = 10
+
+
+class PendingStart:
+    """A switch turned on by this driver that Home Assistant does not show as "on" yet.
+
+    Until then "off" proves nothing: the start may still arrive. Stopping is confirmed by an
+    "off" reported after the stop, or clearly after the start.
+    """
+
+    def __init__(self):
+        self.since = None
+
+    def begin(self):
+        self.since = datetime.now(timezone.utc)
+
+    def observe(self, row):
+        """The switch as read; "on" or a later "off" ends the uncertainty."""
+        if self.since is None:
+            return
+        reported = instant(row.get('last_reported') or row.get('last_updated'))
+        if row.get('state') == 'on' or (row.get('state') == 'off' and reported is not None
+                                        and (reported - self.since).total_seconds() >= START_REPORT_S):
+            self.since = None
+
+    def active(self):
+        return self.since is not None
+
+    def stop(self, ha, entity):
+        """Switch off and wait for the confirmation; raises while the start may still arrive."""
+        self.observe(ha.state(entity))
+        sent = datetime.now(timezone.utc)
+        ha.set(entity, False)
+
+        def off(row):
+            reported = instant(row.get('last_reported') or row.get('last_updated'))
+            return row.get('state') == 'off' and (not self.active() or reported is not None and reported >= sent)
+        confirmed_state(ha, entity, off)
+        self.since = None
 
 
 def confirmed_state(ha, entity, matches, timeout=5):
