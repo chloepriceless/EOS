@@ -73,12 +73,31 @@ _NETWORK_ERRNOS = frozenset(getattr(errno, name) for name in (
 GATEWAY_UNREACHABLE = frozenset({10, 11})
 
 
+# Modbus exceptions of a busy device: 5 acknowledge (still processing), 6 server device busy.
+DEVICE_BUSY = frozenset({5, 6})
+# Fixed causes of a failed device command shown with their own text; 'device_busy' stands for
+# a refusal with a DEVICE_BUSY code.
+COMMAND_REASONS = frozenset({'rejected', 'device_busy', 'not_acknowledged', 'readback_mismatch', 'invalid_response'})
+
+
 def brief_device_failure(error):
     """A device command that may have reached the device but lacked a timely answer:
-    a lost connection or a setting the device did not report back in time. A failed
-    read before a command (DeviceReadError) is brief as well; nothing was sent."""
-    return (connection_lost(error) or getattr(error, 'reason', None) == 'readback_mismatch'
+    a lost connection, a setting the device did not report back in time, a write the
+    device did not acknowledge correctly or a refusal because it is busy. A command is
+    idempotent and confirmed by reading it back, so it is sent again. A failed read
+    before a command (DeviceReadError) is brief as well; nothing was sent."""
+    reason = getattr(error, 'reason', None)
+    return (connection_lost(error) or reason in ('readback_mismatch', 'not_acknowledged')
+            or reason == 'rejected' and getattr(error, 'exception_code', None) in DEVICE_BUSY
             or isinstance(error, DeviceReadError))
+
+
+def command_failure_reason(details):
+    """The fixed cause of a failed device command from its failure details, or None."""
+    reason = details.get('reason') if isinstance(details, dict) else None
+    if reason == 'rejected' and details.get('exception_code') in DEVICE_BUSY:
+        return 'device_busy'
+    return reason if reason in COMMAND_REASONS else None
 
 
 def connection_lost(error):

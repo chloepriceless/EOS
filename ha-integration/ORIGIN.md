@@ -8,6 +8,7 @@ panel, the translations and the tests are their work. Thank you!
 
 - Imported unchanged from commit `fbd76e24ba95c239cd3c076460a397b0d0fdbf4a` (2026-12-14, includes
   release v1.1.0). The development history up to there is in the original repository.
+- The corrections up to `517ab5a` (Modbus storage commands, #153 and #154) were added on the same day.
 - License: Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 - Changes made here are the commits of the EOS repository that touch `ha-integration/`.
 

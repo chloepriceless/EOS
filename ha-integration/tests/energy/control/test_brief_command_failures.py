@@ -9,13 +9,18 @@ from custom_components.eos_energiezentrale.energy.plugins._transport.modbus_tcp 
 from custom_components.eos_energiezentrale.energy.control.controller import COMMAND_RETRY_S
 from custom_components.eos_energiezentrale.energy.sdk.contracts import BatteryCommand
 from custom_components.eos_energiezentrale.energy.sdk.failures import brief_device_failure
+from custom_components.eos_energiezentrale.energy.sdk.issues import failure_details
+from custom_components.eos_energiezentrale.energy.views.status import view_state
 from helpers.common import NOW
 from helpers.huawei_modbus import huawei
 from helpers.controller import case, plan_charging, reading, tick  # noqa: F401 (fixture)
 
 
 @pytest.mark.parametrize('failure', [TimeoutError('timed out'), ConnectionResetError(),
-                                     ModbusError('late', reason='readback_mismatch')])
+                                     ModbusError('late', reason='readback_mismatch'),
+                                     # An overloaded SDongle: a wrong write echo or a busy answer.
+                                     ModbusError('ack', reason='not_acknowledged'),
+                                     ModbusError('busy', exception_code=6, reason='rejected')])
 def test_a_brief_storage_command_failure_is_retried_within_the_limit(case, failure):
     plan_charging(case)
     case.battery.apply.side_effect = failure
@@ -53,9 +58,40 @@ def test_a_confirmed_command_ends_the_retry(case):
 def test_brief_device_failures():
     assert brief_device_failure(TimeoutError())
     assert brief_device_failure(ModbusError('late', reason='readback_mismatch'))
+    assert brief_device_failure(ModbusError('ack', reason='not_acknowledged'))
+    for code in (5, 6):
+        assert brief_device_failure(ModbusError('busy', exception_code=code, reason='rejected'))
     for error in (ModbusError('no', exception_code=3, reason='rejected'),
-                  ModbusError('ack', reason='not_acknowledged'), ValueError('invalid')):
+                  ModbusError('no', reason='rejected'), ModbusError('bad', reason='invalid_response'),
+                  ValueError('invalid')):
         assert not brief_device_failure(error)
+
+
+@pytest.mark.parametrize('error,reason,message', [
+    (ModbusError('ack', reason='not_acknowledged'), 'not_acknowledged', 'notice.runtime_not_acknowledged'),
+    (ModbusError('busy', exception_code=6, reason='rejected'), 'rejected', 'notice.runtime_device_busy'),
+    (ModbusError('no', exception_code=3, reason='rejected'), 'rejected', 'notice.runtime_rejected'),
+    (ModbusError('late', reason='readback_mismatch'), 'readback_mismatch', 'notice.runtime_readback_mismatch'),
+    (ModbusError('bad', reason='invalid_response'), 'invalid_response', 'notice.runtime_invalid_response'),
+    (ValueError('other'), None, 'notice.runtime'),
+])
+def test_a_failed_command_names_its_cause_in_diagnostics_and_notice(error, reason, message):
+    details = failure_details(error)
+    assert details.get('reason') == reason
+    assert details.get('exception_code') == getattr(error, 'exception_code', None)
+    view = view_state({'errors': {'runtime': type(error).__name__}, 'error_details': {'runtime': details}}, NOW)
+    assert next(row for row in view['notices'] if row['code'] == 'runtime')['message'] == message
+
+
+def test_a_failed_huawei_write_is_kept_in_the_diagnostics_without_values():
+    with huawei() as (driver, _server, _params):
+        driver.read({}, NOW)
+        with patch.object(driver.client, 'write', side_effect=ModbusError('ack', reason='not_acknowledged')):
+            with pytest.raises(ModbusError):
+                driver.apply(BatteryCommand('grid_charge', 2500), {})
+        failure = driver.read_diagnostics['failure']
+        assert (failure['type'], failure['reason']) == ('ModbusError', 'not_acknowledged')
+        assert set(failure) <= {'stage', 'unit', 'address', 'count', 'type', 'reason', 'exception_code'}
 
 
 def test_a_brief_command_failure_is_a_notice_only_once_it_lasts():

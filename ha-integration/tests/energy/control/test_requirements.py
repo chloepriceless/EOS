@@ -340,6 +340,38 @@ class ControllerRequirements(ControllerCase):
         self.assertIsNone(self.app.connection_pause)
         self.assertEqual(self.app.command_retry_since, 0)
 
+    def test_an_unacknowledged_storage_command_is_sent_again_in_the_next_cycle(self):
+        # An overloaded SDongle answers one write with a wrong echo (#153); the next
+        # cycle of the control loop sends the command again and it is confirmed.
+        from custom_components.eos_energiezentrale.energy.plugins._transport.modbus_tcp import ModbusError
+        self.app.set_armed(True)
+        unacknowledged = ModbusError("Modbus write was not acknowledged", reason="not_acknowledged")
+        self.battery.apply.side_effect = [unacknowledged, None]
+        self.battery.release.side_effect = [unacknowledged, None]
+        cycles = []
+
+        def next_cycle(_):
+            # Stop after the second cycle; between them nothing else happens.
+            cycles.append(self.app.armed)
+            if len(cycles) == 2:
+                self.app.stop_event.set()
+
+        with (patch("custom_components.eos_energiezentrale.energy.control.controller.datetime") as clock,
+              patch("custom_components.eos_energiezentrale.energy.control.controller.monotonic", return_value=0),
+              patch.object(self.app.stop_event, "wait", side_effect=next_cycle),
+              patch.object(self.app, "remember_control") as remember):
+            clock.now.return_value = NOW
+            self.app.run()
+        sent = self.battery.apply.call_count + self.battery.release.call_count
+        self.assertEqual(sent, 2)
+        # Control stayed on through both cycles and was never switched off or persisted off.
+        self.assertEqual(cycles, [True, True])
+        self.assertTrue(self.app.armed)
+        self.assertNotIn("runtime", self.app.errors)
+        self.assertIsNone(self.app.failed_command)
+        self.assertIsNone(self.app.command_retry_since)
+        remember.assert_not_called()
+
     def test_malformed_forecast_keeps_live_metering_available(self):
         self.eos.solution.return_value = {"start_solution_datetime": NOW.isoformat(),
                                           "interval_seconds": 900, "parameters": "invalid"}

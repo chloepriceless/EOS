@@ -98,6 +98,14 @@ describe('settings', () => {
     expect(calls).toContainEqual(['settings', { battery_min_soc: 50, battery_max_soc: 85 }])
   })
 
+  it('hand nothing over to EOS at a site without storage', async () => {
+    const { set, click, calls } = open({ battery_limits_status: 'unmanaged', battery_group: { battery_count: 0, devices: [] } })
+    await flush()
+    await set('holiday_state', 'SN')
+    await click('#savebar .btn.primary')
+    expect(calls).toContainEqual(['settings', { holiday_state: 'SN', holiday_locality: '' }])
+  })
+
   it('require a price when the manual PV price is selected without one', async () => {
     const { input, set, click, calls, $ } = open({}, { request: (action, values) => (action === 'accounting' && values['period'] ? { ...costs, pv_price_ct: null } : {}) })
     await flush()

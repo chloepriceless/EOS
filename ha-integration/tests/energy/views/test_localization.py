@@ -33,6 +33,8 @@ class LanguageTests(unittest.TestCase):
         keys.update(ERROR_MESSAGES.values())
         from custom_components.eos_energiezentrale.energy.sdk.failures import FORECAST_REASONS
         keys.update('notice.forecast_'+reason for reason in FORECAST_REASONS)
+        from custom_components.eos_energiezentrale.energy.sdk.failures import COMMAND_REASONS
+        keys.update('notice.runtime_'+reason for reason in COMMAND_REASONS)
         keys.update(('notice.unknown', 'notice.eos_cached', 'notice.sources_missing', 'notice.eos_plan_stale',
                      'notice.eos_plan_incomplete', 'notice.plan_fallback_charge', 'notice.plan_fallback_wait',
                      'notice.plan_fallback_no_prices',

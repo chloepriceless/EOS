@@ -1,7 +1,7 @@
 """Backend-owned notices and control status, shared by the UI and HA logs."""
 from ..sdk.values import instant, number
 from ..sdk.measurements import MEASUREMENT_KEYS
-from ..sdk.failures import FORECAST_REASONS, IDLE_REASONS
+from ..sdk.failures import FORECAST_REASONS, IDLE_REASONS, command_failure_reason
 from ..sdk.issues import safe_kind
 
 ERROR_MESSAGES = {key: 'notice.' + key for key in (
@@ -45,6 +45,8 @@ def view_state(data, now):
                 # The wallbox's own cause selects a fixed text; unknown causes keep the generic one.
                 reason = details.get('reason')
                 message = 'notice.vehicle_idle_' + (reason if reason in IDLE_REASONS else 'unknown')
+            elif area == 'runtime' and command_failure_reason(details):
+                message = 'notice.runtime_' + command_failure_reason(details)
             elif area == 'forecast' and details.get('reason') in FORECAST_REASONS:
                 message = 'notice.forecast_' + details['reason']
             elif area == 'eos' and code == 'eos' and details.get('reason') in ('plan_stale', 'plan_incomplete'):

@@ -48,6 +48,12 @@ def failure_details(error):
         nested = nested.__cause__ or nested.__context__
     if isinstance(error, (BackendError, HardwareAPIError)):
         result.update(reason=error.reason, fields=error.fields)
+    elif isinstance(getattr(error, 'reason', None), str) and error.reason in TRANSPORT_REASONS:
+        # Modbus transport: the fixed cause and the exception code, never the request or values.
+        result['reason'] = error.reason
+        code = getattr(error, 'exception_code', None)
+        if type(code) is int and 0 < code < 256:
+            result['exception_code'] = code
     if isinstance(error, PluginParameterError) and isinstance(error.parameter, str):
         result['parameter'] = safe_kind(error.parameter)
     if isinstance(getattr(error, 'plugin_identifier', None), str):

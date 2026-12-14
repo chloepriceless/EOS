@@ -108,6 +108,8 @@ class HuaweiConnection:
         try: return self.client.write(address,values)
         except (OSError,ValueError) as error:
             context['exception_code']=getattr(error,'exception_code',None)
+            # A failed write is a diagnosis as well, with its stage and register but no value.
+            self.diagnostics['failure']={**context,'type':type(error).__name__,'reason':getattr(error,'reason',None)}
             raise
 
     def update(self,address,values,stage):

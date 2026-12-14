@@ -7,22 +7,21 @@ die veröffentlichten Abschnitte übernimmt die CI aus dem letzten stabilen Rele
 
 ### Features
 
-- Spanisch (es-ES) als Sprache: vollständiges Panel-Sprachpaket (Beitrag von @rafasalsa75), spanische Einrichtungs- und Options-Dialoge, Entitätsnamen und Startmeldungen des Panels. `es` ist in der Option „Panel-Sprache“ wählbar; mit `auto` folgt das Panel einer spanischen Home-Assistant-Sprache. Spanisch wird künftig wie Deutsch und Englisch bei jeder Textänderung mitgepflegt. Siehe `README.md`.
-- Laden ohne EOS-Plan: Lieferte EOS keinen neuen Plan, etwa weil sein Wetterdienst stundenlang ausfiel, lud ein Fahrzeug mit Ladeziel gar nicht und verfehlte das Ziel. Fehlt der Plan für das Fahrzeug länger als 15 Minuten, lädt die Energiezentrale ein aktives Ladeziel jetzt ersatzweise selbst in den günstigsten Zeiten der EOS-Preisprognose vor der Abfahrt, ohne Preise sofort („Ersatzladen“, Hinweis und Log `plan_fallback`). Der Hinweis zu einem unbrauchbaren EOS-Plan nennt außerdem die Ursache: kein neuer Plan seit über einer Stunde (`plan_stale`) oder fehlende Anweisung für ein Gerät (`plan_incomplete`). Siehe `README.md` und `docs/LOGGING.md`.
 - Haushaltsgeräte: Auf der neuen Seite **Geräte** lassen sich Geschirrspüler, Waschmaschine, Trockner, Warmwasser, Pumpen und andere Geräte anlegen und einem Schalter oder einer Start-Taste in Home Assistant zuordnen. EOS plant den Lauf auf Wunsch oder täglich im erlaubten Zeitfenster; mit ausdrücklicher Freigabe je Gerät startet ihn die Energiezentrale automatisch. Nötig ist EOS 0.4.0. Siehe `README.md`, `docs/EOS_COMPATIBILITY.md` und `docs/LOGGING.md`.
 - Übersicht, „Was passiert wann?“: Statt nur des Speichers zeigt der Plan jetzt ein Band je Gerät (Speicher, jedes Fahrzeug, jedes Haushaltsgerät) auf einer gemeinsamen Zeitachse der nächsten 24 Stunden, mit „Jetzt“-Linie, Tagen und ruhigen Farben: grau für Normalbetrieb, schraffiert für gehaltenen Ladestand, farbig für Aktionen. Siehe `README.md`.
 - EOS 0.4.0, Optimierer OHMRAKEL42: Die Prognose wird jetzt nativ gelesen statt über das alte GENETIC-Format. EOS lehnt dieses Format bei mehreren Speichern, Wechselrichtern oder Fahrzeugen und bei anteiliger Entladegrenze ab (HTTP 409); die Diagramme blieben dann leer. Jedes Fahrzeug erhält außerdem seine eigene EOS-Prognose. Ältere EOS-Versionen werden weiter im GENETIC-Format gelesen. Siehe `docs/EOS_COMPATIBILITY.md`.
 
 ### Bugfixes
 
+- Modbus-Speicher (u. a. Huawei SUN2000/LUNA2000): Quittierte ein ausgelastetes Gerät einen Speicherbefehl einmal nicht korrekt (`not_acknowledged`) oder meldete es sich mit der Modbus-Ausnahme 5/6 als beschäftigt, schaltete sich die Steuerung sofort und dauerhaft ab, obwohl Modbus gleich danach wieder normal lief (#153). Solche Fehler gelten jetzt wie eine verspätete Rückmeldung als kurz: Der Befehl wird bis zu 30 Sekunden lang erneut gesendet und per Rücklesen bestätigt; erst danach schaltet die Steuerung wie bisher ab. Außerdem nennen Log, Diagnosedaten und Hinweis die Ursache eines fehlgeschlagenen Gerätebefehls (`reason`, `exception_code`; z. B. „Gerät hat Befehle nicht korrekt bestätigt“ oder „Gerät ausgelastet“), und das Huawei-Plugin führt auch fehlgeschlagene Schreibzugriffe in seinen Diagnosedaten. Siehe `docs/LOGGING.md`.
 - Mehrere Wallboxen, Ausschalten: Wurde die Steuerung kurz nach einem Ladestart ausgeschaltet, blieben die Wallboxen eingeschaltet und die Freigabe galt trotzdem als erledigt, weil der Stopp den Zustand von vor dem Start prüfte. Der Stopp liest jetzt den aktuellen Zustand und wird auch gesendet, wenn Home Assistant den eigenen Start noch nicht zeigt. Eine geschaltete Steckdose in einer Anlage mit mehreren Wallboxen löste außerdem bei jedem Start einen Fehler aus.
-- Netzbezugsgrenze (`grid_limit_w`): Netzladen des Speichers und automatisch gestartete Haushaltsgeräte beachteten die Grenze nicht. Sie teilen sie sich jetzt mit den Fahrzeugen; gerade befohlene, noch nicht gemessene Leistung zählt mit. Siehe `README.md`.
+- Netzbezugsgrenze (`grid_limit_w`): Netzladen des Speichers und automatisch gestartete Haushaltsgeräte beachteten die Grenze nicht. Sie teilen sie sich jetzt mit den Fahrzeugen; gerade befohlene, noch nicht gemessene Leistung zählt mit. Messwerte eines Geräts von vor einem Stopp geben keine Leistung frei, und ein Wiederanlauf eines stehen gebliebenen Fahrzeugs zählt wie ein neuer Start. Siehe `README.md`.
 - Haushaltsgeräte: Ließ sich der bestätigte Start nicht speichern, lief das Gerät ohne Ende weiter. Die Laufzeit wird jetzt unabhängig vom Speichern überwacht. Ein Start im Notstrombetrieb zwischen zwei Regelzyklen ist ausgeschlossen, und `unknown` gilt bei einer Taste nicht mehr als Bestätigung. EOS-Pläne nur mit Haushaltsgeräten werden angenommen.
 - Notstrom: Meldete der Speicher Notstrombetrieb, aber gerade keine Messwerte, galt bis zu 30 Sekunden weiter die alte Meldung „Netzbetrieb“. Die frische Meldung zählt jetzt sofort.
 - Wallbox antwortet nicht: Überlast kurz nach dem Start, ein erreichtes Ladeziel und die Speicher-Untergrenze der PV-Unterstützung stoppen die Ladung jetzt auch während einer überbrückten Ablesung.
 - Deye, PV-Unterstützung: Der Speicher entlud bereits ins Netz, bevor das Fahrzeug Leistung bezog.
 - EOS-Ausfall: Nach Ablauf der fünf Minuten lief eine Ladung nach Plan bis zu 15 Minuten weiter, auch über einen bekannten Stopp hinaus. Das gilt nur noch, solange EOS eine laufende Berechnung meldet.
-- Anlagen ohne Speicher: Die Fahrzeugsteuerung wartete ohne Hinweis dauerhaft auf Speicher-Messwerte.
+- Anlagen ohne Speicher: Die Fahrzeugsteuerung wartete ohne Hinweis dauerhaft auf Speicher-Messwerte. Auch das Senden von Akkugrenzen an EOS entfällt dort.
 - Einphasige Fahrzeuge erhielten bei anteiliger EOS-Planung bis zum Doppelten des geplanten Stroms.
 - Mehrere Fronius-Speicher wechselten beim Netzladen in jedem Zyklus zwischen Laden und Neutralstellung.
 - EOS 0.4.0: Anteile beim Netzladen beziehen sich auf die Leistung, mit der EOS plant. Eine Bezugsgrenze zur Spitzenlastkappung (`peak_shaving_threshold_w`) wird beachtet. Siehe `docs/EOS_COMPATIBILITY.md`.
@@ -38,12 +37,31 @@ die veröffentlichten Abschnitte übernimmt die CI aus dem letzten stabilen Rele
 - Übersicht: Akkuladung gilt nur dann als PV-Überschuss, wenn die PV-Leistung nach dem Hausverbrauch ausreicht.
 - „Spät laden“ begann in der Nacht der Zeitumstellung im Frühjahr bis zu eine Stunde zu spät. Ein Fahrzeug ohne eigene Wallbox und ohne Kapazität schaltete die Steuerung ab.
 - EOS 0.4.0, Entladegrenze: Plante EOS im Eigenverbrauch nur einen Teil der Entladeleistung (`SELF_CONSUMPTION` mit Faktor unter 1), entlud der Speicher trotzdem bis zur vollen eingestellten Leistung. Der geplante Anteil der Entladeleistung, mit der EOS rechnet, wird jetzt eingehalten; nur die ausdrücklich aktivierte PV-Unterstützung des Fahrzeugs hat weiter Vorrang. Pläne älterer Optimierer sind nicht betroffen, weil der Faktor dort etwas anderes bedeutet. Siehe `docs/EOS_COMPATIBILITY.md`.
+
+### Breaking Changes
+
+- Keine.
+
+### Security
+
+- Keine.
+
+## 1.1.0 - 2026-12-14
+
+### Features
+
+- Spanisch (es-ES) als Sprache: vollständiges Panel-Sprachpaket (Beitrag von @rafasalsa75), spanische Einrichtungs- und Options-Dialoge, Entitätsnamen und Startmeldungen des Panels. `es` ist in der Option „Panel-Sprache“ wählbar; mit `auto` folgt das Panel einer spanischen Home-Assistant-Sprache. Spanisch wird künftig wie Deutsch und Englisch bei jeder Textänderung mitgepflegt. Siehe `README.md`.
+- Laden ohne EOS-Plan: Lieferte EOS keinen neuen Plan, etwa weil sein Wetterdienst stundenlang ausfiel, lud ein Fahrzeug mit Ladeziel gar nicht und verfehlte das Ziel. Fehlt der Plan für das Fahrzeug länger als 15 Minuten, lädt die Energiezentrale ein aktives Ladeziel jetzt ersatzweise selbst in den günstigsten Zeiten der EOS-Preisprognose vor der Abfahrt, ohne Preise sofort („Ersatzladen“, Hinweis und Log `plan_fallback`). Der Hinweis zu einem unbrauchbaren EOS-Plan nennt außerdem die Ursache: kein neuer Plan seit über einer Stunde (`plan_stale`) oder fehlende Anweisung für ein Gerät (`plan_incomplete`). Siehe `README.md` und `docs/LOGGING.md`.
+
+### Bugfixes
+
 - CI, Code scanning: Pull Requests aus Forks ließen sich nicht mergen („Code scanning is waiting for results from CodeQL“), weil das CodeQL-Default-Setup von GitHub keine Fork-PRs analysiert, das Ruleset für `main` aber CodeQL-Ergebnisse verlangt. CodeQL läuft jetzt als eigener Workflow (`.github/workflows/codeql.yml`) für Python, JavaScript/TypeScript und GitHub Actions bei jedem PR nach `main`, auch aus Forks, sowie bei Pushes auf `main` und wöchentlich. Das Default setup muss dafür einmalig deaktiviert werden. Siehe `docs/CI.md`.
 - Zeitleiste des Speichers: Geplante Abschnitte wurden nur nach dem EOS-Modus beschriftet; `NON_EXPORT` erschien deshalb auch nachts ohne PV und ohne Akkuleistung als „Solar charging“/„PV-Laden“. Geplante Abschnitte heißen jetzt danach, was der Speicher laut Prognose tut (PV-Laden, Netzladen, deckt das Haus, hält Ladestand), und werden stundenweise geteilt, wenn sich das ändert; Farbe und Legende zeigen weiter den EOS-Modus, der angetippte Abschnitt nennt beides. Gilt für die Übersicht und die Speicherseite. Siehe `README.md` (#146, gemeldet von @rafasalsa75).
 - Prognose (EOS 0.4.0): Lieferte EOS die Startzeit der Optimierung in UTC (`…Z`), wurde die Prognose außerhalb von UTC nie angezeigt („The EOS forecast could not be read“, `EOS solution start is unknown`). Die Startstunde wird jetzt in der in EOS eingestellten Zeitzone (`general.timezone`) verglichen; die Zeitzone wird höchstens stündlich neu gelesen. Ist sie nicht gesetzt oder unbekannt, gilt wie bisher die Zeitangabe von EOS. Kann EOS die Konfiguration nicht liefern, zeigen Diagnose und Log jetzt die eigentliche Ursache, etwa eine Zeitüberschreitung (Beitrag von @rafasalsa75).
 - NRGkick Gen2 (lokale API): Ladevorgänge brachen beim Start immer wieder ab („Vehicle charging paused by control: reason=wallbox_power_missing“ bzw. `wallbox_phases_missing`). Die NRGkick meldet in den ersten Sekunden eines Ladevorgangs eine leicht negative Leistung (z. B. −21 W) und bei „lädt“ noch offene Relais (`relay_state` 0); beides galt als fehlender Messwert und pausierte die Regelung sofort. Leistungen bis −100 W gelten jetzt als 0 W, und bei offenen Relais gilt die eingestellte Phasenzahl. Siehe `docs/PLUGINS.md`.
 - Prognose: Konnte die EOS-Prognose nicht gelesen werden, zeigte das Panel nur „Die EOS-Prognose konnte nicht gelesen werden“ ohne Ursache (#146). Hinweis und Log nennen jetzt die Ursache: Zeitüberschreitung, EOS nicht erreichbar, HTTP-Fehler von EOS, Start der Lösung passt nicht zum Lauf (Zeitzone oder laufende Berechnung) oder unvollständige Antwort. Die Diagnosedaten enthalten sie unter `details.reason`; ein Ursachenwechsel wird protokolliert. Siehe `docs/LOGGING.md`.
 - Tests, Prognose: Die Formatprüfung der EOS-Prognose stützte sich nur auf künstliche Testdaten mit lokalem Zeitversatz (`+01:00`); dadurch fiel der UTC-Fall (`…Z`) aus #143 in der CI nicht auf (#146). Anonymisierte echte Antworten von EOS 0.4.0-Dev (Health mit `…Z`, stündliche GENETIC-Lösung, Preisprognose; Beitrag von @rafasalsa75) liegen jetzt in `tests/fixtures/eos/` und werden in beiden Schreibweisen der Startzeit geprüft. Keine Änderung an der Integration. Siehe `docs/EOS_COMPATIBILITY.md`.
+- Abhängigkeit `homeassistant` von 2026.12.1 auf 2026.12.2 aktualisiert (`requirements-test.txt`); automatisch erfasst.
 
 ### Breaking Changes
 

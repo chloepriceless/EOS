@@ -190,13 +190,19 @@ nennt `plugin_measurements_incomplete` die Ursache `not_reported`, `invalid_valu
 `out_of_range` mit Stufe `nrg`, ohne den Wert.
 
 Auch ein Speicherbefehl, der kurz keine Bestätigung erhält, beendet die Steuerung
-nicht sofort. Gemeint sind eine Zeitüberschreitung, eine abgebrochene Verbindung
-oder ein Gerät, das einen geschriebenen Wert nicht rechtzeitig zurückmeldet
-(`readback_mismatch`). Die Steuerung bleibt an, und der nächste Regelzyklus sendet
+nicht sofort. Gemeint sind eine Zeitüberschreitung, eine abgebrochene Verbindung,
+ein Gerät, das einen geschriebenen Wert nicht rechtzeitig zurückmeldet
+(`readback_mismatch`), einen Schreibbefehl nicht korrekt quittiert (`not_acknowledged`)
+oder mit der Modbus-Ausnahme 5 bzw. 6 meldet, dass es ausgelastet ist (z. B. ein
+überlasteter Huawei-SDongle). Die Steuerung bleibt an, und der nächste Regelzyklus sendet
 den Befehl erneut und liest den Wert wieder zurück; ein verspätet übernommener Wert
 gilt dann als bestätigt (das Huawei-Plugin liest ihn sogar vor dem Schreiben und
 schreibt ihn dann nicht erneut). Gelingt das 30 Sekunden lang nicht,
-gilt wie bisher `runtime` bzw. `control_resume`. Ebenso erscheint
+gilt wie bisher `runtime` bzw. `control_resume`. Bei `runtime` nennen die Details eines
+Modbus-Fehlers die feste Ursache (`reason`: `rejected`, `not_acknowledged`,
+`readback_mismatch`, `invalid_response`) und gegebenenfalls `exception_code`, ohne Register-
+oder Messwerte; der Hinweis zeigt dazu einen eigenen Text, bei Code 5 oder 6 „ausgelastet“.
+Ebenso erscheint
 `plugin_operation_failed` für einen solchen Fehler eines Plugin-Befehls, auch eines
 Wallbox-Befehls, erst nach 30 Sekunden; ein abgewiesener Befehl (Modbus-Ausnahme)
 oder eine ungültige Antwort sofort. Als anhaltend zählt ein solcher Lese- oder
@@ -516,12 +522,17 @@ incomplete once at once, but not a timeout. A slightly negative total power (dow
 `out_of_range` with stage `nrg`, without the value.
 
 A storage command that briefly lacks its confirmation does not end control at once
-either: a timeout, a dropped connection or a device that does not report a written
-value back in time (`readback_mismatch`). Control stays on and the next control
+either: a timeout, a dropped connection, a device that does not report a written
+value back in time (`readback_mismatch`), does not acknowledge a write correctly
+(`not_acknowledged`) or reports being busy with Modbus exception 5 or 6 (e.g. an
+overloaded Huawei SDongle). Control stays on and the next control
 cycle sends the command again and reads the value back; a value the device applied
 late is confirmed then (the Huawei plugin even reads it before writing and then does
 not write it again). If that does not succeed within 30
-seconds, `runtime` or `control_resume` applies as before. Likewise,
+seconds, `runtime` or `control_resume` applies as before. For `runtime`, the details of a
+Modbus failure name the fixed cause (`reason`: `rejected`, `not_acknowledged`,
+`readback_mismatch`, `invalid_response`) and, if any, `exception_code`, without register or
+measured values; the notice shows its own text for it, "busy" for code 5 or 6. Likewise,
 `plugin_operation_failed` for such a failure of a plugin command, including a
 wallbox command, appears only after 30 seconds; a refused command (Modbus
 exception) or an invalid answer appears at once. Such a read or command failure
