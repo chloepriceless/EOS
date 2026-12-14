@@ -288,7 +288,7 @@ class HomeAssistantRequirements(HomeAssistantCase):
             for _ in range(2):
                 ledger.last_eos_attempt = None
                 coordinator.accounting.schedule_refresh()
-                await coordinator.accounting.refresh_task
+                await self.settle()
         self.assertEqual(ledger.curves_reason_view(), "battery_profile_unavailable")
         self.assertEqual(sum("battery_profile_unavailable" in line for line in logs.output), 1)
 

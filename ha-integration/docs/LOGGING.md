@@ -482,7 +482,8 @@ a notice and log warning only once it lasts 30 seconds. Other read failures, suc
 as HTTP 404 or invalid answers, appear at once; control still bridges them for at
 most 30 seconds (a wallbox: 120 seconds). If the fresh grid import exceeds the grid
 limit while a wallbox reading is bridged, control still stops the wallbox
-(`grid_limit_during_wallbox_hold`).
+(`grid_limit_during_wallbox_hold`), as it does when the charge target is reached
+(`no_charge_demand`) and at the lowest storage SoC of PV support (`battery_support_floor`).
 The start and end of such a bridge are only in the debug log:
 `Device reading held: area=<wallbox_read|battery_read>` and
 `Device reading hold ended: area=… reason=<valid_reading|not_held>`.
