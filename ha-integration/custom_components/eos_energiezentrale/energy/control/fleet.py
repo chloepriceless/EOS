@@ -405,7 +405,7 @@ class FleetController(Controller):
         if 'battery_read' in self.read_hold:
             return  # A held storage reading keeps the last confirmed storage command.
         order=self.order_for(opts["battery_resource"],now)
-        command=battery_command(order,battery.soc,{**opts,"battery_min_soc":self.config.daily["battery_min_soc"],
+        command=battery_command(order,battery.soc,{**opts,"eos_discharge_w":self.eos_discharge_w,"battery_min_soc":self.config.daily["battery_min_soc"],
             "battery_max_soc":self.config.daily["battery_max_soc"]},self.config.daily["battery_pv_support"] and
             any(app.pv_session and app.read_control_input(app.config.wallbox,rows,now,'wallbox_read').charging
                 for _,app,_ in self.controllers),
