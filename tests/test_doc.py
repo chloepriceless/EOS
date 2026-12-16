@@ -1,11 +1,15 @@
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+
+from akkudoktoreos.config.config import ConfigEOS
 
 DIR_PROJECT_ROOT = Path(__file__).parent.parent
 DIR_TESTDATA = Path(__file__).parent / "testdata"
@@ -14,6 +18,106 @@ DIR_DOCS_GENERATED = DIR_PROJECT_ROOT / "docs" / "_generated"
 DIR_TEST_GENERATED = DIR_TESTDATA / "docs" / "_generated"
 
 GITHUB_ACTIONS = os.getenv("GITHUB_ACTIONS")
+
+
+def _normalize_development_version(version: str) -> str:
+    """Ignore the commit-derived suffix, while retaining the release version.
+
+    The release version may carry a release candidate suffix (``0.4.0rc4.dev<digits>``), as
+    ``akkudoktoreos.core.version`` allows.
+    """
+    return re.sub(r"^(v?\d+\.\d+\.\d+(?:rc[1-9]\d*)?)\.dev\d+$", r"\1.dev", version)
+
+
+def _comparable_openapi_spec(spec: dict) -> dict:
+    """Normalize only info.version; preserve the rest of the schema verbatim."""
+    return spec | {
+        "info": spec["info"]
+        | {"version": _normalize_development_version(spec["info"]["version"])}
+    }
+
+
+def _comparable_openapi_md(markdown: str) -> str:
+    """Normalize only the generated document's version header."""
+    return re.sub(
+        r"(?m)^(\*\*Version\*\*: `)([^`]+)(`)$",
+        lambda match: match[1] + _normalize_development_version(match[2]) + match[3],
+        markdown,
+        count=1,
+    )
+
+
+def test_openapi_version_comparison():
+    expected = {"info": {"version": "v0.3.0.dev123", "title": "EOS"}, "paths": {"/a": {}}}
+    actual = {"info": {"version": "v0.3.0.dev456", "title": "EOS"}, "paths": {"/a": {}}}
+    assert _comparable_openapi_spec(actual) == _comparable_openapi_spec(expected)
+    assert _comparable_openapi_spec(actual | {"paths": {"/b": {}}}) != _comparable_openapi_spec(
+        expected
+    )
+    assert _comparable_openapi_spec(
+        actual | {"info": {"version": "v0.4.0.dev456"}}
+    ) != _comparable_openapi_spec(expected)
+    assert _comparable_openapi_spec(
+        actual | {"info": {"version": "v0.3.0"}}
+    ) != _comparable_openapi_spec(expected)
+    rc_expected = {"info": {"version": "v0.4.0rc4.dev123", "title": "EOS"}, "paths": {}}
+    rc_actual = {"info": {"version": "v0.4.0rc4.dev456", "title": "EOS"}, "paths": {}}
+    assert _comparable_openapi_spec(rc_actual) == _comparable_openapi_spec(rc_expected)
+    assert _comparable_openapi_spec(
+        rc_actual | {"info": {"version": "v0.4.0rc5.dev456"}}
+    ) != _comparable_openapi_spec(rc_expected)
+    assert _comparable_openapi_spec(
+        rc_actual | {"info": {"version": "v0.4.0rc4"}}
+    ) != _comparable_openapi_spec(rc_expected)
+
+
+def test_openapi_markdown_version_comparison():
+    expected = "# EOS\n\n**Version**: `v0.3.0.dev123`\n\n## Endpoint A\n"
+    actual = expected.replace("dev123", "dev456")
+    assert _comparable_openapi_md(actual) == _comparable_openapi_md(expected)
+    assert _comparable_openapi_md(actual.replace("Endpoint A", "Endpoint B")) != _comparable_openapi_md(
+        expected
+    )
+    assert _comparable_openapi_md(actual.replace("v0.3.0", "v0.4.0")) != _comparable_openapi_md(
+        expected
+    )
+    assert _comparable_openapi_md(actual + "v0.3.0.dev456") != _comparable_openapi_md(
+        expected + "v0.3.0.dev123"
+    )
+    rc_expected = expected.replace("v0.3.0.dev123", "v0.4.0rc4.dev123")
+    assert _comparable_openapi_md(
+        rc_expected.replace("dev123", "dev456")
+    ) == _comparable_openapi_md(rc_expected)
+
+
+def test_config_documentation_requires_a_timezone_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.syspath_prepend(str(DIR_PROJECT_ROOT))
+    from scripts import generate_config_md
+
+    monkeypatch.setattr(generate_config_md, "to_datetime", lambda: SimpleNamespace(timezone_name=None))
+    output = tmp_path / "config.md"
+    with pytest.raises(RuntimeError, match="Documentation generation requires a timezone name"):
+        generate_config_md.write_to_file(output, "Configuration documentation")
+    assert not output.exists()
+
+
+def test_generic_time_windows_keep_nested_documentation(monkeypatch):
+    from akkudoktoreos.config.configabc import TimeWindowSequence
+
+    monkeypatch.syspath_prepend(str(DIR_PROJECT_ROOT))
+    from scripts import generate_config_md
+
+    monkeypatch.setattr(generate_config_md, "documented_types", set())
+    monkeypatch.setattr(generate_config_md, "undocumented_types", {})
+    markdown = generate_config_md.generate_config_table_md(
+        TimeWindowSequence, ["time_windows"], "", toplevel=True, extra_config=True
+    )
+    assert "`list[akkudoktoreos.config.configabc.TimeWindow]`" in markdown
+    assert ":::{table} time_windows::windows::list" in markdown
+    assert "| start_time | `Time`" in markdown
+    assert "| duration | `Duration`" in markdown
 
 
 @pytest.mark.skipif(GITHUB_ACTIONS == "true", reason="Skipped on GitHub Actions - TODO!")
@@ -44,7 +148,9 @@ def test_openapi_spec_current(config_eos, set_other_timezone):
     expected_spec_str = json.dumps(expected_spec, indent=4, sort_keys=True)
 
     try:
-        assert json.loads(spec_str) == json.loads(expected_spec_str)
+        assert _comparable_openapi_spec(json.loads(spec_str)) == _comparable_openapi_spec(
+            json.loads(expected_spec_str)
+        )
     except AssertionError as e:
         pytest.fail(
             f"Expected {new_spec_path} to equal {expected_spec_path}.\n"
@@ -76,7 +182,7 @@ def test_openapi_md_current(config_eos, set_other_timezone):
         f_new.write(spec_md)
 
     try:
-        assert spec_md == expected_spec_md
+        assert _comparable_openapi_md(spec_md) == _comparable_openapi_md(expected_spec_md)
     except AssertionError as e:
         pytest.fail(
             f"Expected {new_spec_md_path} to equal {expected_spec_md_path}.\n"
@@ -118,10 +224,10 @@ def test_config_md_current(config_eos, set_other_timezone):
 
         # Create test files
         try:
-            config_eos._force_documentation_mode = True
+            ConfigEOS._force_documentation_mode = True
             config_md = generate_config_md.generate_config_md(tested[0], config_eos)
         finally:
-            config_eos._force_documentation_mode = False
+            ConfigEOS._force_documentation_mode = False
 
     # Check test files are the same as the expected files
     for i, expected_path in enumerate(expected):

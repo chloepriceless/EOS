@@ -1,18 +1,20 @@
 # Define the targets
-.PHONY: help install dist test test-system test-ci test-profile \
+.PHONY: help install dist test test-system test-ci test-browser test-profile \
         docker-run docker-build docs read-docs clean format gitlint mypy \
         run run-dev run-dash run-dash-dev prepare-version test-version uv-update
 
 # Use uv for all program actions
 UV := uv
-PYTHON := $(UV) run python
+UV_PYTHON := python3
+PYTHON := $(UV) run --python $(UV_PYTHON) python
 PYTEST := $(UV) run pytest
-MYPY := $(UV) run mypy
-PRECOMMIT := $(UV) run pre-commit
+MYPY := $(UV) run --locked --exact --extra dev python -m mypy --config-file pyproject.toml
+PRECOMMIT := $(UV) run --locked --extra dev pre-commit
 COMMITIZEN := $(UV) run cz
 
 # - Take VERSION from version.py
-VERSION := $(shell $(PYTHON) scripts/get_version.py)
+# Evaluate only for targets that need it, so typing never runs an unlocked uv command.
+VERSION = $(shell $(PYTHON) scripts/get_version.py)
 
 # Default target
 all: help
@@ -38,39 +40,40 @@ help:
 	@echo "  test          - Run tests."
 	@echo "  test-finalize - Run all tests (e.g. to finalize a commit)."
 	@echo "  test-system   - Run tests with system tests enabled."
-	@echo "  test-ci       - Run tests as CI does. No user config file allowed."
+	@echo "  test-ci       - Run tests as CI does (server tests, other tests in parallel, docs, Docker)."
+	@echo "                  No user config file allowed."
+	@echo "  test-browser  - Run the EOSdash browser tests in headless Chromium (installs Chromium)."
 	@echo "  test-profile  - Run single test optimization with profiling."
 	@echo "  dist          - Create distribution (in dist/)."
 	@echo "  clean         - Remove generated documentation, distribution and virtual environment."
 	@echo "  prepare-version - Prepare a version defined in setup.py."
 
 # Target to create a version.txt
+# Uses pure python write to version.txt to circumvent Windows specific echo handling (which fails).
+.PHONY: version-txt
 version-txt:
-	# Get the version from the package for setuptools (and pip)
-	VERSION=$$(${PYTHON} scripts/get_version.py)
-	@echo "$(VERSION)" > version.txt
+	@$(PYTHON) -c "from pathlib import Path; Path('version.txt').write_text('$(VERSION)', encoding='utf-8')"
 	@echo "version.txt set to '$(VERSION)'."
 
 # Target to install EOS in editable form (development mode) into virtual environment.
-install: version-txt
-	# Upgrade installation and dependencies
+# Upgrades installation and dependencies
+install:
 	$(UV) sync --extra dev
 	@echo "EOS version $(VERSION) installed in editable form (development mode)."
 
 # Target to rebuild the virtual environment.
 update-env:
 	@echo "Rebuilding virtual environment to match pyproject.toml..."
-	uv rebuild
+	$(UV) sync --upgrade --extra dev
 	@echo "Environment rebuilt."
 
 # Target to create a distribution.
-dist: version-txt
-	$(PIP) install build
-	$(PYTHON) -m build --wheel
+dist:
+	$(UV) build --wheel
 	@echo "Distribution created (see dist/)."
 
 # Target to generate documentation
-gen-docs: version-txt
+gen-docs:
 	$(PYTHON) ./scripts/generate_config_md.py --output-file docs/_generated/config.md
 	$(PYTHON) ./scripts/generate_openapi_md.py --output-file docs/_generated/openapi.md
 	$(PYTHON) ./scripts/generate_openapi.py --output-file openapi.json
@@ -132,10 +135,29 @@ test:
 	@echo "Running tests..."
 	$(PYTEST) -vs --cov src --cov-report term-missing
 
-# Target to run tests as done by CI on Github.
+# Target to run tests as done by CI on Github (.github/workflows/pytest.yml), one part after
+# the other: the server tests (test-server), the other tests in parallel (test-shard, without
+# splitting them into shards), the Sphinx build (docs-test) and the Docker checks (docker-test).
+# Every test runs once. The coverage report covers the first two parts, like the test job.
+# The browser tests (browser-test) have their own target test-browser.
+# The parallel part starts one pytest-xdist worker per core, but at most TEST_CI_MAX_WORKERS:
+# one worker per core runs out of memory or threads on machines with many cores.
+TEST_CI_MAX_WORKERS ?= 8
+test-ci: export COVERAGE_CORE := sysmon
 test-ci:
 	@echo "Running tests as CI..."
-	$(PYTEST) --finalize --check-config-side-effect -vs --cov src --cov-report term-missing
+	$(PYTEST) --finalize --check-config-side-effect -m "eos_server and not docs and not docker" -vs --durations=25 --cov src --cov-report=
+	$(PYTEST) --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -n auto --maxprocesses=$(TEST_CI_MAX_WORKERS) -v --durations=25 --cov src --cov-append --cov-report term-missing
+	$(PYTEST) --finalize --check-config-side-effect -m docs -vs
+	$(PYTEST) --finalize --check-config-side-effect -m docker -vs
+
+# Target to run the EOSdash browser tests in headless Chromium.
+# The browser is installed for the user (~/.cache/ms-playwright), not in the virtual environment.
+# --extra dev installs playwright even if the environment was synced without it.
+test-browser:
+	@echo "Running EOSdash browser tests..."
+	$(UV) run --extra dev playwright install chromium
+	$(UV) run --extra dev pytest --browser-test -m browser -vs
 
 # Target to run tests including the system tests.
 test-system:
@@ -160,7 +182,7 @@ format:
 gitlint:
 	$(COMMITIZEN) check --rev-range main..HEAD
 
-# Target to format code.
+# Check the complete typing policy in the locked development environment.
 mypy:
 	$(MYPY)
 
@@ -168,13 +190,13 @@ mypy:
 docker-run:
 	@echo "Build and run EOS docker container locally."
 	@echo "Persistent data (and config) in ${HOME}/.local/share/net.akkudoktor.eos"
-	@docker pull python:3.13.9-slim
+	@docker pull python:3.13.15-slim
 	@docker compose up --remove-orphans
 
 docker-build:
 	@echo "Build EOS docker container locally."
 	@echo "Persistent data (and config) in ${HOME}/.local/share/net.akkudoktor.eos"
-	@docker pull python:3.13.9-slim
+	@docker pull python:3.13.15-slim
 	@docker compose build
 
 # Propagete version info to all version files

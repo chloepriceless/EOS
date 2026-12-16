@@ -1,23 +1,54 @@
 import asyncio
+import importlib
 import json
 import os
+import re
 import signal
+import socket
+import subprocess
+import sys
 import time
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Union
 
 import psutil
 import pytest
 import requests
-from conftest import cleanup_eos_eosdash
+from conftest import cleanup_eos_eosdash, is_owned_pid
 from loguru import logger
+from pydantic import ValidationError
 
+from akkudoktoreos.config.configabc import is_home_assistant_addon
 from akkudoktoreos.core.version import __version__
-from akkudoktoreos.server.server import get_default_host, wait_for_port_free
+from akkudoktoreos.server import server as server_module
+from akkudoktoreos.server.server import (
+    ServerCommonSettings,
+    fix_data_directories_permissions,
+    get_default_host,
+    get_default_port,
+    get_host_ip,
+    switch_user,
+    wait_for_port_free,
+)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Directory symlinks require privileges on Windows")
+def test_temp_directory_alias_is_contained(tmp_path, is_in_test_dir):
+    """Resolved path containment accepts aliases but rejects sibling directories."""
+    target = tmp_path / "server"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+
+    assert is_in_test_dir(alias / "config.json", str(target))
+    assert is_in_test_dir(target / "config.json", str(alias))
+    assert not is_in_test_dir(tmp_path / "server-other" / "config.json", str(target))
 
 
 class TestServer:
-    def test_server_setup_for_class(self, server_setup_for_class):
+    def test_server_setup_for_class(self, server_setup_for_class, is_in_test_dir):
         """Ensure server is started."""
         server = server_setup_for_class["server"]
         eos_dir = server_setup_for_class["eos_dir"]
@@ -39,14 +70,260 @@ class TestServer:
         data_folder_path = Path(config_json["general"]["data_folder_path"])
         data_ouput_path = Path(config_json["general"]["data_output_path"])
         # Assure we are working in test environment
-        assert str(config_folder_path).startswith(eos_dir)
-        assert str(config_file_path).startswith(eos_dir)
-        assert str(data_folder_path).startswith(eos_dir)
-        assert str(data_ouput_path).startswith(eos_dir)
+        assert is_in_test_dir(config_folder_path, eos_dir)
+        assert is_in_test_dir(config_file_path, eos_dir)
+        assert is_in_test_dir(data_folder_path, eos_dir)
+        assert is_in_test_dir(data_ouput_path, eos_dir)
+
+    def test_health_has_no_last_run_datetime_before_the_first_run(
+        self, server_setup_for_class: dict[str, Union[str, int]]
+    ) -> None:
+        """A server that started without an energy management run answers no last run time."""
+        server = server_setup_for_class["server"]
+
+        result = requests.get(f"{server}/v1/health", timeout=2)
+        assert result.status_code == HTTPStatus.OK
+        health = result.json()
+        assert health["energy-management"]["last_run_datetime"] is None
+
+
+class TestServerSettingsValidation:
+    """Test the port restrictions in ServerCommonSettings when running as HA addon."""
+
+    def test_ha_addon_default_ports_ok(self, config_eos, monkeypatch):
+        """Default ports are accepted in HA addon mode."""
+        monkeypatch.setattr("akkudoktoreos.server.server.is_home_assistant_addon", lambda: True)
+        assert config_eos.server.port == get_default_port()  # 8503
+        assert config_eos.server.eosdash_port == get_default_port() + 1  # 8504
+
+    def test_server_port_restriction_in_ha_addon(self, config_eos, monkeypatch):
+        """Server port must be the default (8503) in HA addon mode."""
+        monkeypatch.setattr("akkudoktoreos.server.server.is_home_assistant_addon", lambda: True)
+        with pytest.raises(ValidationError) as excinfo:
+            config_eos.server.port = 9000
+        assert "Server port number `8503` for Home Assistant add-on can not be changed" in str(
+            excinfo.value
+        )
+
+    def test_eosdash_port_restriction_in_ha_addon(self, config_eos, monkeypatch):
+        """EOSdash port must be the default (8504) in HA addon mode."""
+        monkeypatch.setattr("akkudoktoreos.server.server.is_home_assistant_addon", lambda: True)
+        with pytest.raises(ValidationError) as excinfo:
+            config_eos.server.eosdash_port = 9001
+        assert "EOSdash port number `8504` for Home Assistant add-on can not be changed" in str(
+            excinfo.value
+        )
+
+    def test_ports_allowed_when_not_ha_addon(self, config_eos):
+        """Custom ports are allowed when not in HA addon mode."""
+        # is_home_assistant_addon() returns False by default in this test environment
+        config_eos.server.port = 9000
+        config_eos.server.eosdash_port = 9001
+        assert config_eos.server.port == 9000
+        assert config_eos.server.eosdash_port == 9001
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Needs POSIX users")
+class TestSwitchUser:
+    """The servers do not go on as root if they shall run as another user."""
+
+    @pytest.fixture
+    def user(self) -> str:
+        """Name of an existing user, the one that runs the tests."""
+        import pwd
+
+        return pwd.getpwuid(os.getuid()).pw_name
+
+    @pytest.fixture
+    def as_root(self, monkeypatch, user):
+        """Let the process look like a process of root that may not switch the user."""
+        root = SimpleNamespace(pw_name="root")
+        account = SimpleNamespace(pw_name=user, pw_uid=12345, pw_gid=12345, pw_dir="/")
+
+        def denied(*args):
+            raise PermissionError("not permitted")
+
+        monkeypatch.setattr(server_module.os, "geteuid", lambda: 0)
+        monkeypatch.setattr(server_module.os, "getuid", lambda: 0)
+        for name in ("setgroups", "setgid", "setuid"):
+            monkeypatch.setattr(server_module.os, name, denied)
+        monkeypatch.setattr(
+            server_module,
+            "pwd",
+            SimpleNamespace(
+                getpwuid=lambda uid: root, getpwnam=lambda name: {user: account, "root": root}[name]
+            ),
+        )
+
+    def test_failure_as_root_stops_the_start(self, as_root, user):
+        with pytest.raises(RuntimeError, match="does not start as root"):
+            switch_user(user)
+        with pytest.raises(RuntimeError, match="does not start as root"):
+            switch_user("unknown")
+
+    def test_root_on_purpose(self, as_root):
+        switch_user(None)
+        switch_user("root")
+
+    def test_without_root_the_user_is_kept(self, user):
+        """A container that is started with another user can not switch, but is not root."""
+        if os.getuid() == 0:
+            pytest.skip("The tests run as root")
+        switch_user(user)
+        switch_user("unknown")
+
+    @pytest.mark.parametrize("module, run", [("eos", "run_eos"), ("eosdash", "run_eosdash")])
+    def test_servers_do_not_start(self, config_eos, monkeypatch, module, run):
+        """The failure reaches the start functions before they open a port."""
+        monkeypatch.setattr("sys.argv", [module])
+        server = importlib.import_module(f"akkudoktoreos.server.{module}")
+
+        def failed(run_as_user):
+            raise RuntimeError("switch failed")
+
+        monkeypatch.setattr(server, "switch_user", failed)
+        for name in ("wait_for_port_free", "get_config", "setup_eos_config"):
+            monkeypatch.setattr(server, name, lambda *args, **kwargs: config_eos, raising=False)
+        monkeypatch.setattr(
+            server, "fix_data_directories_permissions", lambda run_as_user: None, raising=False
+        )
+        monkeypatch.setattr(server.uvicorn, "run", lambda *args, **kwargs: pytest.fail("started"))
+        with pytest.raises(RuntimeError, match="switch failed"):
+            getattr(server, run)()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Needs POSIX users")
+class TestFixDataDirectoriesPermissions:
+    @pytest.fixture
+    def data(self, config_eos, monkeypatch, tmp_path):
+        """The only data directory."""
+        data = tmp_path / "owned"
+        data.mkdir()
+        folders = SimpleNamespace(
+            data_folder_path=data, data_output_path=None, config_folder_path=None
+        )
+        config = SimpleNamespace(general=folders, cache=SimpleNamespace(path=lambda: None))
+        monkeypatch.setattr(server_module, "get_config", lambda: config)
+        return data
+
+    def test_links_are_not_followed(self, data, tmp_path, monkeypatch):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "file").touch()
+        (data / "file").touch()
+        (data / "link").symlink_to(outside / "file")
+        (data / "directory").symlink_to(outside)
+        changed = {}
+
+        def chown(path, uid, gid, *, follow_symlinks=True):
+            changed[Path(path).relative_to(tmp_path).as_posix()] = follow_symlinks
+
+        monkeypatch.setattr(server_module.os, "chown", chown)
+
+        fix_data_directories_permissions()
+
+        assert changed.pop("owned")
+        assert changed == {"owned/file": False, "owned/link": False, "owned/directory": False}
+
+    @pytest.mark.parametrize("error", [PermissionError("denied"), OSError("read-only")])
+    def test_error_in_an_empty_directory_is_reported(self, data, monkeypatch, caplog, error):
+        def chown(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(server_module.os, "chown", chown)
+
+        fix_data_directories_permissions()
+
+        assert str(data) in caplog.text
+
+
+def wait_for_eosdash(eosdash_server: str, timeout: float) -> int:
+    """Return the PID of the EOSdash that answers the health check."""
+    deadline = time.monotonic() + timeout
+    error = "no answer"
+    while True:
+        try:
+            response = requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
+            if response.status_code == HTTPStatus.OK:
+                return response.json()["pid"]
+            error = f"{response.status_code}, {response.text}"
+        except requests.RequestException as ex:
+            error = str(ex)
+        if time.monotonic() >= deadline:
+            pytest.fail(f"Connection to {eosdash_server}/eosdash/health failed: {error}")
+        time.sleep(0.5)
+
+
+class TestShutdownTask:
+    """The shutdown that the admin endpoints start in the background."""
+
+    @pytest.mark.asyncio
+    async def test_it_ends_without_an_exception(self, monkeypatch):
+        """The task saves, stops EOSdash and signals the process, then simply returns.
+
+        An exception left in the task is logged as "Task exception was never retrieved".
+        """
+        from akkudoktoreos.server import eos
+
+        calls: list[str] = []
+
+        async def record(name: str) -> None:
+            calls.append(name)
+
+        async def no_wait(seconds: float) -> None:
+            calls.append(f"sleep {seconds}")
+
+        monkeypatch.setattr(eos, "save_eos_state", lambda: record("save"))
+        monkeypatch.setattr(eos, "stop_eosdash", lambda: record("stop eosdash"))
+        monkeypatch.setattr(eos, "terminate_eos", lambda: calls.append("terminate"))
+        monkeypatch.setattr(eos.asyncio, "sleep", no_wait)
+
+        await eos.server_shutdown_task()
+
+        assert calls == ["save", "sleep 5", "stop eosdash", "terminate"]
+
+    @pytest.mark.parametrize(
+        ("os_name", "expected"),
+        [("nt", ("raise", signal.SIGINT)), ("posix", ("kill", signal.SIGTERM))],
+    )
+    def test_terminate_signals_the_own_process(self, monkeypatch, os_name, expected):
+        """On Windows EOS raises SIGINT in itself: a CTRL_C_EVENT for its pid is not delivered."""
+        from akkudoktoreos.server import eos
+
+        sent: list[tuple[str, int]] = []
+        monkeypatch.setattr(eos.os, "name", os_name)
+        monkeypatch.setattr(eos.signal, "raise_signal", lambda sig: sent.append(("raise", sig)))
+        monkeypatch.setattr(eos.os, "kill", lambda pid, sig: sent.append(("kill", sig)))
+
+        eos.terminate_eos()
+
+        assert sent == [expected]
+
+    @pytest.mark.asyncio
+    async def test_the_endpoint_keeps_the_task(self, monkeypatch):
+        """The event loop holds tasks only weakly; EOS keeps the shutdown task until it ends."""
+        from akkudoktoreos.server import eos
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def shutdown() -> None:
+            started.set()
+            await release.wait()
+
+        monkeypatch.setattr(eos, "server_shutdown_task", shutdown)
+
+        await eos.fastapi_admin_server_shutdown_post()
+        await started.wait()
+
+        assert len(eos.background_shutdown_tasks) == 1
+        release.set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not eos.background_shutdown_tasks
 
 
 class TestServerStartStop:
-
     @pytest.mark.asyncio
     async def test_forward_stream_truncates_very_long_line(self, monkeypatch, tmp_path):
         """Test logging from EOSdash can also handle very long lines."""
@@ -56,21 +333,19 @@ class TestServerStartStop:
         monkeypatch.setenv("EOS_CONFIG_DIR", str(eos_dir))
 
         # Import after env vars are set
+        from akkudoktoreos.server.rest import starteosdash
         from akkudoktoreos.server.rest.starteosdash import (
             EOSDASH_LOG_MAX_LINE_BYTES,
             _eosdash_log_worker,
-            eosdash_log_queue,
             forward_stream,
         )
 
-        # ---- Ensure queue + worker are initialized ----
-        if eosdash_log_queue is None:
-            from akkudoktoreos.server.rest import starteosdash
-
-            starteosdash.eosdash_log_queue = asyncio.Queue(maxsize=10)
-            worker_task = asyncio.create_task(_eosdash_log_worker())
-        else:
-            worker_task = None
+        # ---- Queue + worker of this test ----
+        # A queue left behind by an earlier test of this process (test_server_start_eosdash)
+        # has no worker and belongs to a closed event loop. monkeypatch restores the value.
+        log_queue: asyncio.Queue = asyncio.Queue(maxsize=10)
+        monkeypatch.setattr(starteosdash, "eosdash_log_queue", log_queue)
+        worker_task = asyncio.create_task(_eosdash_log_worker())
 
         long_message = "X" * (EOSDASH_LOG_MAX_LINE_BYTES + 10_000)
         raw_line = f"INFO some.module:123 some_func - {long_message}\n"
@@ -98,12 +373,8 @@ class TestServerStartStop:
             logger.remove(logger_id)
 
             # Clean shutdown of worker (important for pytest)
-            if worker_task:
-                from akkudoktoreos.server.rest import starteosdash
-
-                if starteosdash.eosdash_log_queue:
-                    starteosdash.eosdash_log_queue.put_nowait(None)
-                await worker_task
+            log_queue.put_nowait(None)
+            await worker_task
 
         # ---- Assert ----
         assert len(records) == 1, "Expected exactly one log record"
@@ -115,10 +386,87 @@ class TestServerStartStop:
         assert len(msg) <= EOSDASH_LOG_MAX_LINE_BYTES + 20
 
     @pytest.mark.asyncio
+    async def test_forward_stream_ends_at_eof(self, monkeypatch, tmp_path):
+        """The last line needs no newline, and only the rest of a too long line is dropped."""
+        monkeypatch.setenv("EOS_DIR", str(tmp_path))
+        monkeypatch.setenv("EOS_CONFIG_DIR", str(tmp_path))
+
+        from akkudoktoreos.server.rest import starteosdash
+
+        class Reader(asyncio.StreamReader):
+            """Fails instead of hanging if it is read again and again after its end."""
+
+            reads = 0
+
+            async def readuntil(self, separator=b"\n"):
+                self.reads += 1
+                assert self.reads < 100, "Endless loop"
+                return await super().readuntil(separator)
+
+        monkeypatch.setattr(starteosdash, "eosdash_log_queue", None)
+        monkeypatch.setattr(starteosdash, "EOSDASH_LOG_MAX_LINE_BYTES", 100)
+        reader = Reader(limit=64)
+        long_line = b"INFO | " + b"X" * 300
+        reader.feed_data(long_line + b"\nINFO | second\nINFO | last")
+        reader.feed_eof()
+        messages = []
+        logger_id = logger.add(lambda message: messages.append(message.record["message"]))
+        try:
+            await starteosdash.forward_stream(reader)
+        finally:
+            logger.remove(logger_id)
+
+        assert messages[0].startswith("XXX")
+        assert messages[0].endswith("[TRUNCATED]")
+        assert messages[1:] == ["second", "last"]
+
+    @pytest.mark.asyncio
+    async def test_forward_stream_drops_lines_when_queue_is_full(self, monkeypatch, tmp_path):
+        """Lines that do not fit into the log queue are dropped with a single warning."""
+
+        eos_dir = tmp_path
+        monkeypatch.setenv("EOS_DIR", str(eos_dir))
+        monkeypatch.setenv("EOS_CONFIG_DIR", str(eos_dir))
+
+        # Import after env vars are set
+        from akkudoktoreos.server.rest import starteosdash
+        from akkudoktoreos.server.rest.starteosdash import forward_stream
+
+        # A queue for one entry and no worker: the second and the third line find it full.
+        log_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+        monkeypatch.setattr(starteosdash, "eosdash_log_queue", log_queue)
+        monkeypatch.setattr(starteosdash, "eosdash_last_drop_warning", float("-inf"))
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"INFO | some/module.py:123 | some_func | first\n"
+            b"INFO | some/module.py:124 | some_func | second\n"
+            b"a line without log metadata\n"
+        )
+        reader.feed_eof()
+
+        records = []
+
+        def sink(message):
+            records.append(message.record)
+
+        logger_id = logger.add(sink, level="WARNING")
+        try:
+            await forward_stream(reader)
+        finally:
+            logger.remove(logger_id)
+
+        assert log_queue.qsize() == 1
+        drop_warnings = [record for record in records if "queue full" in record["message"]]
+        assert len(drop_warnings) == 1, "Expected one rate-limited warning for two dropped lines"
+
+    @pytest.mark.eos_server
+    @pytest.mark.asyncio
     async def test_server_start_eosdash(self, config_eos, monkeypatch, tmp_path):
         """Test the EOSdash server startup from EOS.
 
         Do not use any fixture as this will make pytest the owner of the EOSdash port.
+        The test binds the fixed EOSdash port itself, hence the ``eos_server`` marker.
 
         Tests that:
         1. EOSdash starts via the supervisor
@@ -131,7 +479,11 @@ class TestServerStartStop:
         monkeypatch.setenv("EOS_CONFIG_DIR", str(eos_dir))
 
         # Import with environment vars set to prevent creation of EOS.config.json in wrong dir.
-        from akkudoktoreos.server.rest.starteosdash import supervise_eosdash
+        from akkudoktoreos.server.rest import starteosdash
+
+        # The supervisor creates the log queue in this test's event loop. monkeypatch
+        # removes it again, so no later test of the process finds a queue of a closed loop.
+        monkeypatch.setattr(starteosdash, "eosdash_log_queue", None)
 
         config_eos.server.host = get_default_host()
         config_eos.server.port = 8503
@@ -141,82 +493,169 @@ class TestServerStartStop:
 
         eosdash_server = f"http://{config_eos.server.eosdash_host}:{config_eos.server.eosdash_port}"
 
-        # Cleanup any EOS and EOSdash process left.
-        cleanup_eos_eosdash(
-            host=config_eos.server.host,
-            port=config_eos.server.port,
-            eosdash_host=config_eos.server.eosdash_host,
-            eosdash_port=config_eos.server.eosdash_port,
-            server_timeout=timeout,
+        # Port may be blocked
+        assert wait_for_port_free(
+            config_eos.server.eosdash_port, timeout=120, waiting_app_name="EOSdash"
         )
 
-        # Port may be blocked
-        assert wait_for_port_free(config_eos.server.eosdash_port, timeout=120, waiting_app_name="EOSdash")
+        owned_processes: list[psutil.Process] = []
+        try:
+            await starteosdash.supervise_eosdash()
+            process = starteosdash.eosdash_proc
+            assert process is not None, "EOSdash supervisor did not start a process"
+            owned_processes.append(psutil.Process(process.pid))
 
-        """Start EOSdash."""
-        await supervise_eosdash()
+            startup = False
+            error = ""
+            for _ in range(int(timeout / 3)):
+                try:
+                    resp = requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
+                    if resp.status_code == HTTPStatus.OK:
+                        startup = True
+                        break
+                    error = f"{resp.status_code}, {str(resp.content)}"
+                except requests.RequestException as ex:
+                    error = str(ex)
+                await asyncio.sleep(3)
 
-        # give EOSdash some time to startup
-        await asyncio.sleep(1)
+            assert startup, f"Connection to {eosdash_server}/eosdash/health failed: {error}"
+            health = resp.json()
+            assert health.get("status") == "alive"
+            assert health.get("version") == __version__
+            assert is_owned_pid(owned_processes[0], health.get("pid"))
 
-        # ---------------------------------
-        # Wait for health endpoint to come up
-        # ---------------------------------
-        startup = False
-        error = ""
-
-        for retries in range(int(timeout / 3)):
+            # Terminate the process started by this test, then reap it via asyncio.
+            process.terminate()
+            await asyncio.wait_for(process.wait(), timeout=timeout)
             try:
                 resp = requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
-                if resp.status_code == HTTPStatus.OK:
-                    startup = True
-                    break
-                error = f"{resp.status_code}, {str(resp.content)}"
-            except Exception as ex:
-                error = str(ex)
+            except requests.RequestException:
+                pass
+            else:
+                assert resp.status_code != HTTPStatus.OK
+        finally:
+            cleanup_eos_eosdash(
+                host=config_eos.server.host,
+                port=config_eos.server.port,
+                eosdash_host=config_eos.server.eosdash_host,
+                eosdash_port=config_eos.server.eosdash_port,
+                server_timeout=timeout,
+                owned_processes=owned_processes,
+                config_dir=str(config_eos.general.config_folder_path),
+            )
+            if starteosdash.eosdash_proc is not None:
+                await asyncio.wait_for(starteosdash.eosdash_proc.wait(), timeout=timeout)
 
-            await asyncio.sleep(3)
+    @pytest.mark.skipif(os.name == "nt", reason="Needs POSIX signals")
+    @pytest.mark.asyncio
+    async def test_stop_eosdash_terminates_the_process(self, monkeypatch, tmp_path):
+        """EOSdash ends when EOS asks it to."""
+        monkeypatch.setenv("EOS_DIR", str(tmp_path))
+        monkeypatch.setenv("EOS_CONFIG_DIR", str(tmp_path))
 
-        assert startup, f"Connection to {eosdash_server}/eosdash/health failed: {error}"
+        from akkudoktoreos.server.rest import starteosdash
 
-        health = resp.json()
-        assert health.get("status") == "alive"
-        assert health.get("version") == __version__
-
-        # ---------------------------------
-        # Shutdown EOSdash (as provided)
-        # ---------------------------------
-        try:
-            resp = requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
-            if resp.status_code == HTTPStatus.OK:
-                pid = resp.json().get("pid")
-                assert pid is not None, "EOSdash did not report a PID"
-
-                os.kill(pid, signal.SIGTERM)
-                time.sleep(1)
-
-                # After shutdown, the server should not respond OK anymore
-                try:
-                    resp2 = requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
-                    assert resp2.status_code != HTTPStatus.OK
-                except Exception:
-                    pass  # expected
-        except Exception:
-            pass  # ignore shutdown errors for safety
-
-        # ---------------------------------
-        # Cleanup any leftover processes
-        # ---------------------------------
-        cleanup_eos_eosdash(
-            host=config_eos.server.host,
-            port=config_eos.server.port,
-            eosdash_host=config_eos.server.eosdash_host,
-            eosdash_port=config_eos.server.eosdash_port,
-            server_timeout=timeout,
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
         )
+        try:
+            monkeypatch.setattr(starteosdash, "eosdash_proc", process)
+
+            await starteosdash.stop_eosdash()
+
+            assert process.returncode == -signal.SIGTERM
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+    @pytest.mark.skipif(os.name == "nt", reason="Needs POSIX signals")
+    @pytest.mark.asyncio
+    async def test_stop_eosdash_kills_after_the_timeout(self, monkeypatch, tmp_path):
+        """EOSdash that ignores the request is killed when EOS waited long enough."""
+        monkeypatch.setenv("EOS_DIR", str(tmp_path))
+        monkeypatch.setenv("EOS_CONFIG_DIR", str(tmp_path))
+
+        from akkudoktoreos.server.rest import starteosdash
+
+        # The child prints when its handler ignores SIGTERM.
+        ignore_sigterm = (
+            "import signal, time\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "print('ready', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            ignore_sigterm,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout = process.stdout
+            assert stdout is not None
+            assert await stdout.readline() == b"ready\n"
+            monkeypatch.setattr(starteosdash, "eosdash_proc", process)
+            monkeypatch.setattr(starteosdash, "EOSDASH_STOP_TIMEOUT", 0.5)
+
+            await starteosdash.stop_eosdash()
+
+            assert process.returncode == -signal.SIGKILL
+        finally:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+    @pytest.mark.skipif(os.name == "nt", reason="The stop of EOSdash is verified on POSIX only")
+    @pytest.mark.parametrize("stop", ["shutdown endpoint", "SIGTERM"])
+    def test_server_shutdown_stops_eosdash(self, server_setup_for_function, stop):
+        """The EOSdash that EOS started ends with EOS, and its port is closed."""
+        server = server_setup_for_function["server"]
+        eosdash_server = server_setup_for_function["eosdash_server"]
+        timeout = server_setup_for_function["timeout"]
+
+        eosdash = psutil.Process(wait_for_eosdash(eosdash_server, timeout))
+
+        if stop == "SIGTERM":
+            result = requests.get(f"{server}/v1/health", timeout=2)
+            assert result.status_code == HTTPStatus.OK
+            psutil.Process(result.json()["pid"]).send_signal(signal.SIGTERM)
+        else:
+            result = requests.post(f"{server}/v1/admin/server/shutdown", timeout=2)
+            assert result.status_code == HTTPStatus.OK
+
+        _, alive = psutil.wait_procs([eosdash], timeout=timeout)
+        assert not alive, "EOSdash outlived the EOS that started it"
+        with pytest.raises(requests.RequestException):
+            requests.get(f"{eosdash_server}/eosdash/health", timeout=2)
 
     @pytest.mark.skipif(os.name == "nt", reason="Server restart not supported on Windows")
-    def test_server_restart(self, server_setup_for_function, is_system_test):
+    def test_server_restart_stops_the_old_eosdash(self, server_setup_for_function):
+        """After a restart the EOSdash of the new EOS serves the dashboard."""
+        server = server_setup_for_function["server"]
+        eosdash_server = server_setup_for_function["eosdash_server"]
+        timeout = server_setup_for_function["timeout"]
+
+        old_eosdash = psutil.Process(wait_for_eosdash(eosdash_server, timeout))
+
+        result = requests.post(f"{server}/v1/admin/server/restart", timeout=2)
+        assert result.status_code == HTTPStatus.OK
+        new_pid = result.json()["pid"]
+
+        _, alive = psutil.wait_procs([old_eosdash], timeout=timeout)
+        assert not alive, "The EOSdash from before the restart is still alive"
+
+        eosdash_pid = wait_for_eosdash(eosdash_server, timeout)
+        assert eosdash_pid != old_eosdash.pid
+        assert psutil.Process(eosdash_pid).ppid() == new_pid
+
+    @pytest.mark.skipif(os.name == "nt", reason="Server restart not supported on Windows")
+    def test_server_restart(self, server_setup_for_function, is_system_test, is_in_test_dir):
         """Test server restart."""
         server = server_setup_for_function["server"]
         eos_dir = server_setup_for_function["eos_dir"]
@@ -235,10 +674,10 @@ class TestServerStartStop:
             "cachefilestore.json"
         )
         # Assure we are working in test environment
-        assert str(config_folder_path).startswith(eos_dir)
-        assert str(config_file_path).startswith(eos_dir)
-        assert str(data_folder_path).startswith(eos_dir)
-        assert str(data_ouput_path).startswith(eos_dir)
+        assert is_in_test_dir(config_folder_path, eos_dir)
+        assert is_in_test_dir(config_file_path, eos_dir)
+        assert is_in_test_dir(data_folder_path, eos_dir)
+        assert is_in_test_dir(data_ouput_path, eos_dir)
 
         if is_system_test:
             # Prepare cache entry and get cached data
@@ -309,6 +748,8 @@ class TestServerStartStop:
         assert result.json()["status"] == "alive"
         pid = result.json()["pid"]
         assert pid == new_pid
+        # No run happened since the start of the new EOS.
+        assert result.json()["energy-management"]["last_run_datetime"] is None
 
         result = requests.get(f"{server}/v1/admin/cache")
         assert result.status_code == HTTPStatus.OK
@@ -344,7 +785,9 @@ class TestServerWithEnv:
         """Ensure server is started with environment passed to configuration."""
         server = server_setup_for_class["server"]
 
-        assert server_setup_for_class["eosdash_port"] == int(self.eos_env["EOS_SERVER__EOSDASH_PORT"])
+        assert server_setup_for_class["eosdash_port"] == int(
+            self.eos_env["EOS_SERVER__EOSDASH_PORT"]
+        )
 
         result = requests.get(f"{server}/v1/config")
         assert result.status_code == HTTPStatus.OK
@@ -353,4 +796,300 @@ class TestServerWithEnv:
         config_json = result.json()
 
         # Assure config got configuration from environment
-        assert config_json["server"]["eosdash_port"] == int(self.eos_env["EOS_SERVER__EOSDASH_PORT"])
+        assert config_json["server"]["eosdash_port"] == int(
+            self.eos_env["EOS_SERVER__EOSDASH_PORT"]
+        )
+
+
+class TestServerReload:
+    """EOS with uvicorn's auto-reload (``server.reload``, used by ``make run-dev``)."""
+
+    STARTUP_TIMEOUT_S = 90
+
+    @staticmethod
+    def free_port() -> int:
+        """Return a free TCP port on the default host that EOS accepts (1024..49151).
+
+        Starts above the ports of the other server tests (8503, 8504, 8555).
+        """
+        for port in range(8513, 8600):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.bind((get_default_host(), port))
+                except OSError:
+                    continue
+                return port
+        pytest.fail("No free port for the EOS reload test in 8513..8599")
+
+    @staticmethod
+    def stop_process_tree(process: subprocess.Popen) -> None:
+        """Stop a process and all of its descendants (reloader, worker)."""
+        try:
+            parent = psutil.Process(process.pid)
+            processes = [*parent.children(recursive=True), parent]
+        except psutil.NoSuchProcess:
+            return
+        for proc in processes:
+            try:
+                proc.terminate()
+            except psutil.NoSuchProcess:
+                pass
+        _, alive = psutil.wait_procs(processes, timeout=15)
+        for proc in alive:
+            try:
+                proc.kill()
+            except psutil.NoSuchProcess:
+                pass
+        process.wait(timeout=15)
+
+    def test_server_starts_with_reload(self, tmp_path: Path) -> None:
+        """The reload worker initializes the singletons that run_eos() set up in the parent.
+
+        The worker process imports the app afresh. Without initialization in the
+        app's lifespan, the startup fails with 'access before init'.
+        """
+        eos_dir = tmp_path / "eos"
+        eos_dir.mkdir()
+        # An empty config file, so EOS does not fall back to the user's config file.
+        (eos_dir / "EOS.config.json").write_text("{}", encoding="utf-8")
+        host = get_default_host()
+        port = self.free_port()
+        env = os.environ.copy()
+        env.update(
+            {
+                "EOS_DIR": str(eos_dir),
+                "EOS_CONFIG_DIR": str(eos_dir),
+                "PYTHONIOENCODING": "utf-8",
+            }
+        )
+        log_path = tmp_path / "eos.log"
+        with log_path.open("w", encoding="utf-8") as log_file:
+            # cwd: the reloader watches the working directory, not the repository.
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "akkudoktoreos.server.eos",
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                    "--reload",
+                    "true",
+                    "--startup_eosdash",
+                    "false",
+                ],
+                cwd=tmp_path,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                health: dict = {}
+                deadline = time.monotonic() + self.STARTUP_TIMEOUT_S
+                while time.monotonic() < deadline and process.poll() is None:
+                    try:
+                        response = requests.get(f"http://{host}:{port}/v1/health", timeout=2)
+                        if response.status_code == HTTPStatus.OK:
+                            health = response.json()
+                            break
+                    except requests.RequestException:
+                        pass
+                    time.sleep(1)
+                worker_pids = {
+                    child.pid for child in psutil.Process(process.pid).children(recursive=True)
+                } if process.poll() is None else set()
+            finally:
+                self.stop_process_tree(process)
+
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        assert health.get("status") == "alive", f"EOS with --reload did not start:\n{log}"
+        assert "before init" not in log, log
+        # The app runs in the reload worker, a child of the started process.
+        assert health.get("pid") in worker_pids
+
+
+class TestEosdashRedirect:
+    """Redirects to EOSdash must target an address the client can reach.
+
+    See https://github.com/Akkudoktor-EOS/EOS/issues/1320: the redirect was built from
+    the EOSdash bind address, so remote clients were sent to their own localhost.
+    """
+
+    @pytest.fixture
+    def client(self, config_eos):
+        from fastapi.testclient import TestClient
+
+        from akkudoktoreos.server.eos import app
+
+        config_eos.server.eosdash_host = "127.0.0.1"
+        config_eos.server.eosdash_port = 8504
+        return TestClient(app, follow_redirects=False)
+
+    @pytest.mark.parametrize("host", ["localhost:8503", "127.0.0.1:8503"])
+    def test_root_redirect_uses_request_host(self, client, host):
+        """The root redirect points to the host the client used, not to the bind address."""
+        response = client.get("/", headers={"Host": host})
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == f"http://{host.split(':')[0]}:8504/"
+
+    def test_root_redirect_uses_host_ip_of_the_eos_machine(self, client):
+        """Access by the IP address of the EOS machine redirects to that address."""
+        host_ip = get_host_ip()
+        response = client.get("/", headers={"Host": f"{host_ip}:8503"})
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == f"http://{host_ip}:8504/"
+
+    def test_root_redirect_ignores_untrusted_forwarded_headers(self, client):
+        """Raw forwarding headers cannot override the public dashboard address."""
+        response = client.get(
+            "/",
+            headers={
+                "Host": "localhost",
+                "X-Forwarded-Host": "eos.example.com",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == "http://localhost:8504/"
+
+    def test_root_redirect_keeps_local_host(self, client):
+        """Local access still redirects to the local EOSdash."""
+        response = client.get("/", headers={"Host": "127.0.0.1:8503"})
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == "http://127.0.0.1:8504/"
+
+    def test_untrusted_request_host_is_not_reflected(self, client):
+        """An unknown Host header must not become the redirect target."""
+        response = client.get("/", headers={"Host": "attacker.example"})
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        assert "attacker.example:8504" not in response.text
+        assert "eosdash_public_url" in response.text
+
+    def test_untrusted_request_host_on_unknown_path(self, client):
+        """The 404 page offers no link for an unknown Host header."""
+        response = client.get("/no-such-page", headers={"Host": "attacker.example"})
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        assert "attacker.example:8504" not in response.text
+
+    def test_eosdash_path_redirect_keeps_path(self, client):
+        """The path is preserved when redirecting to EOSdash."""
+        response = client.get("/eosdash/health", headers={"Host": "localhost:8503"})
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == "http://localhost:8504/eosdash/health"
+
+    def test_encoded_path_stays_in_dashboard_path(self, client, config_eos) -> None:
+        """Escaped filename characters stay in the path under the public base URL."""
+        config_eos.server.eosdash_public_url = "https://energy.example.com/dashboard"
+        path = "/eosdash/export%3Fweekly%23summary"
+
+        response = client.get(path, headers={"Host": "localhost:8503"})
+
+        assert response.status_code == HTTPStatus.SEE_OTHER
+        assert response.headers["location"] == f"https://energy.example.com/dashboard{path}"
+
+    @pytest.mark.parametrize(
+        ("path", "expected"),
+        [("eosdash/assets/../health", "eosdash/health"), ("eosdash/assets/..", "eosdash/")],
+    )
+    def test_sanitizer_normalizes_path_segments(self, path: str, expected: str) -> None:
+        """Dot segments resolve before the path is appended to the dashboard base."""
+        from akkudoktoreos.server.eos import _sanitize_redirect_path
+
+        assert _sanitize_redirect_path(path) == expected
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/eosdash:payload",
+            "/eosdash+custom:payload",
+            "/eosdash:%09payload",
+            "/eosdash:%0Apayload",
+        ],
+    )
+    def test_scheme_bearing_path_is_rejected(self, client, path):
+        """User paths must not replace the configured dashboard URL with a scheme."""
+        response = client.get(path, headers={"Host": "localhost:8503"})
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        assert "location" not in response.headers
+
+    @pytest.mark.parametrize(
+        "path",
+        ["eosdash:payload", "./eosdash:payload", "eosdash:\tpayload", "eosdash:\npayload"],
+    )
+    def test_sanitizer_rejects_schemes_after_normalization(self, path):
+        """Normalization must not turn an accepted path into a scheme-bearing URL."""
+        from akkudoktoreos.server.eos import _sanitize_redirect_path
+
+        assert _sanitize_redirect_path(path) is None
+
+    def test_unknown_path_error_page_links_to_request_host(self, client):
+        """The 404 page links to EOSdash on the host the client used."""
+        response = client.get("/no-such-page", headers={"Host": "localhost:8503"})
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        # The link must be real HTML, the error page escapes the message it is given.
+        assert "&lt;a href" not in response.text
+        # Compare the whole link target, a substring check would also accept a foreign host.
+        hrefs = [href for href in re.findall(r'href="([^"]*)"', response.text) if href != "/docs"]
+        assert hrefs == ["http://localhost:8504/"]
+
+    def test_error_page_escapes_request_url(self, client):
+        """A crafted URL is shown as text, never as markup."""
+        response = client.get(
+            "/%3Cscript%3Ealert(1)%3C/script%3E", headers={"Host": "localhost:8503"}
+        )
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        assert "<script>alert(1)</script>" not in response.text
+
+    @pytest.mark.parametrize("host", ["[::1]", "[::1]:8503"])
+    def test_direct_ipv6_preserves_address(self, client, host):
+        """An IPv6 address keeps its brackets in the redirect."""
+        response = client.get("/", headers={"Host": host})
+        assert response.headers["location"] == "http://[::1]:8504/"
+
+    def test_untrusted_ipv6_host_is_not_reflected(self, client):
+        """An IPv6 address that the configuration does not know is not reflected."""
+        response = client.get("/", headers={"Host": "[2001:db8::1234]:8503"})
+        assert response.status_code == HTTPStatus.NOT_FOUND
+        assert "2001:db8::1234" not in response.headers.get("location", "")
+
+    @pytest.mark.parametrize(
+        "public_url",
+        [
+            "https://energy.example.com",
+            "https://energy.example.com:443",
+            "https://energy.example.com:9443/dashboard",
+            "https://[2001:db8::1234]/dashboard",
+        ],
+    )
+    def test_public_url_preserves_proxy_port_and_prefix(self, client, config_eos, public_url):
+        config_eos.server.eosdash_public_url = public_url + "/"
+        headers = {"Host": "internal:8503", "X-Forwarded-Host": "wrong.example"}
+        response = client.get("/", headers=headers)
+        assert response.headers["location"] == public_url + "/"
+        response = client.get("/eosdash/health", headers=headers)
+        assert response.headers["location"] == public_url + "/eosdash/health"
+        response = client.get("/missing", headers=headers)
+        hrefs = [href for href in re.findall(r'href="([^"]*)"', response.text) if href != "/docs"]
+        assert hrefs == [public_url + "/"]
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "",
+            "/dashboard",
+            "//example.com",
+            "ftp://example.com",
+            "https://user:password@example.com",
+            "https://example.com?token=a",
+            "https://example.com#fragment",
+            "https://example.com:99999",
+            "https://example.com:0",
+            "https://example.com\\evil",
+            "https://example.com/\nheader",
+            "https://example.com/a b",
+        ],
+    )
+    def test_invalid_public_url_rejected(self, config_eos, value):
+        with pytest.raises(ValueError):
+            config_eos.server.eosdash_public_url = value

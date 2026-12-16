@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import signal
 import time
 from http import HTTPStatus
@@ -8,13 +9,16 @@ from pathlib import Path
 import pytest
 import requests
 
+from akkudoktoreos.utils.datetimeutil import to_datetime
+
 DIR_TESTDATA = Path(__file__).absolute().parent.joinpath("testdata")
 
 FILE_TESTDATA_EOSSERVER_CONFIG_1 = DIR_TESTDATA.joinpath("eosserver_config_1.json")
 
 
 class TestSystem:
-    def test_prediction_brightsky(self, server_setup_for_class, is_system_test):
+
+    def test_prediction_brightsky(self, server_setup_for_class, is_system_test, is_in_test_dir):
         """Test weather prediction by BrightSky."""
         server = server_setup_for_class["server"]
         eos_dir = server_setup_for_class["eos_dir"]
@@ -26,7 +30,7 @@ class TestSystem:
         config_json = result.json()
         config_folder_path = Path(config_json["general"]["config_folder_path"])
         # Assure we are working in test environment
-        assert str(config_folder_path).startswith(eos_dir)
+        assert is_in_test_dir(config_folder_path, eos_dir)
 
         result = requests.put(f"{server}/v1/config/weather/provider", json="BrightSky")
         assert result.status_code == HTTPStatus.OK
@@ -41,7 +45,13 @@ class TestSystem:
             result = requests.post(f"{server}/v1/prediction/update/BrightSky")
             assert result.status_code == HTTPStatus.OK
 
-            result = requests.get(f"{server}/v1/prediction/series?key=weather_temp_air")
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params={
+                    "key": "weather_temp_air",
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK
 
             data = result.json()
@@ -68,7 +78,13 @@ class TestSystem:
             result = requests.post(f"{server}/v1/prediction/update/ClearOutside")
             assert result.status_code == HTTPStatus.OK, f"Failed: {result.headers} {result.text}"
 
-            result = requests.get(f"{server}/v1/prediction/series?key=weather_temp_air")
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params={
+                    "key": "weather_temp_air",
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK
 
             data = result.json()
@@ -99,7 +115,13 @@ class TestSystem:
             result = requests.post(f"{server}/v1/prediction/update/PVForecastAkkudoktor")
             assert result.status_code == HTTPStatus.OK, f"Failed: {result.headers} {result.text}"
 
-            result = requests.get(f"{server}/v1/prediction/series?key=pvforecast_ac_power")
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params={
+                    "key": "pvforecast_ac_power",
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK
 
             data = result.json()
@@ -130,7 +152,13 @@ class TestSystem:
             result = requests.post(f"{server}/v1/prediction/update/ElecPriceAkkudoktor")
             assert result.status_code == HTTPStatus.OK
 
-            result = requests.get(f"{server}/v1/prediction/series?key=elecprice_marketprice_wh")
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params={
+                    "key": "elecprice_marketprice_wh",
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK
 
             data = result.json()
@@ -157,7 +185,13 @@ class TestSystem:
             result = requests.post(f"{server}/v1/prediction/update/LoadAkkudoktor")
             assert result.status_code == HTTPStatus.OK
 
-            result = requests.get(f"{server}/v1/prediction/series?key=loadforecast_power_w")
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params={
+                    "key": "loadforecast_power_w",
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK
 
             data = result.json()
@@ -165,6 +199,57 @@ class TestSystem:
 
         else:
             pass
+
+    def test_prediction_import(self, server_setup_for_class, is_system_test):
+        """Test eprediction import."""
+        server = server_setup_for_class["server"]
+        eos_dir = server_setup_for_class["eos_dir"]
+
+        # Reset config
+        with FILE_TESTDATA_EOSSERVER_CONFIG_1.open("r", encoding="utf-8", newline=None) as fd:
+            config = json.load(fd)
+        config["elecprice"]["provider"] = "ElecPriceImport"
+        result = requests.put(f"{server}/v1/config", json=config)
+        assert result.status_code == HTTPStatus.OK
+
+        # Assure prediction is enabled
+        result = requests.get(f"{server}/v1/prediction/providers?enabled=true")
+        assert result.status_code == HTTPStatus.OK
+        providers = result.json()
+        assert "ElecPriceImport" in providers
+
+        # Elex price payload
+        payload = {
+            "start_datetime": "2026-05-27 00:00:00",
+            "interval": "1 hour",
+            "elecprice_marketprice_wh": [0.000234, 0.000228, 0.000231],
+        }
+
+        result = requests.put(
+            f"{server}/v1/prediction/import/ElecPriceImport",
+            params={"force_enable": True},
+            json=payload,
+        )
+        assert result.status_code == HTTPStatus.OK
+
+        # Import should work with any provider
+        config["feedintariff"]["provider"] = "FeedInTariffImport"
+        result = requests.put(f"{server}/v1/config", json=config)
+        assert result.status_code == HTTPStatus.OK
+
+        # Feed In Tariff payload
+        payload = {
+            "start_datetime": "2026-05-27 00:00:00",
+            "interval": "1 hour",
+            "feed_in_tariff_wh": [0.000071, 0.000072, 0.000073],
+        }
+
+        result = requests.put(
+            f"{server}/v1/prediction/import/FeedInTariffImport",
+            params={"force_enable": True},
+            json=payload,
+        )
+        assert result.status_code == HTTPStatus.OK
 
     def test_measurement(self, server_setup_for_class, is_system_test):
         """Test measurement endpoints comprehensively."""
@@ -263,7 +348,13 @@ class TestSystem:
         # ----------------------------------------------------------------------
         # 4. GET /v1/measurement/series
         # ----------------------------------------------------------------------
-        result = requests.get(f"{server}/v1/measurement/series", params={"key": "pv1_emr"})
+        result = requests.get(
+            f"{server}/v1/measurement/series",
+            params={
+                "key": "pv1_emr",
+                "processing": "raw",
+            }
+        )
         assert result.status_code == HTTPStatus.OK, f"Failed to GET series: {result.text}"
 
         series_response = result.json()
@@ -275,7 +366,11 @@ class TestSystem:
 
         # Non-existent key must be rejected
         result = requests.get(
-            f"{server}/v1/measurement/series", params={"key": "non_existent_key"}
+            f"{server}/v1/measurement/series",
+            params={
+                "key": "non_existent_key",
+                "processing": "raw",
+            }
         )
         assert result.status_code == HTTPStatus.NOT_FOUND, (
             f"Expected 404 for unknown series key, got {result.status_code}"
@@ -307,7 +402,13 @@ class TestSystem:
         assert len(series_response["data"]) >= 3
 
         # Verify the data round-trips correctly
-        result = requests.get(f"{server}/v1/measurement/series", params={"key": "pv2_emr"})
+        result = requests.get(
+            f"{server}/v1/measurement/series",
+            params={
+                "key": "pv2_emr",
+                "processing": "raw",
+            }
+        )
         assert result.status_code == HTTPStatus.OK
         fetched = result.json()
         fetched_values = list(fetched["data"].values())
@@ -345,7 +446,13 @@ class TestSystem:
 
         # Verify data was loaded for both columns
         for key in ("pv1_emr", "load1_emr"):
-            result = requests.get(f"{server}/v1/measurement/series", params={"key": key})
+            result = requests.get(
+                f"{server}/v1/measurement/series",
+                params={
+                    "key": key,
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK, f"Failed to verify series for {key}"
             series_response = result.json()
             assert len(series_response["data"]) >= 3, f"Expected >=3 data points for {key}"
@@ -388,7 +495,13 @@ class TestSystem:
             ("load1_emr", [60.5, 55.3]),
             ("pv2_emr", [150.8, 175.2]),
         ):
-            result = requests.get(f"{server}/v1/measurement/series", params={"key": key})
+            result = requests.get(
+                f"{server}/v1/measurement/series",
+                params={
+                    "key": key,
+                    "processing": "raw",
+                }
+            )
             assert result.status_code == HTTPStatus.OK, f"Failed to verify {key} after data PUT"
             fetched = result.json()
             fetched_values = list(fetched["data"].values())
@@ -411,6 +524,291 @@ class TestSystem:
         assert result.status_code == HTTPStatus.BAD_REQUEST, (
             f"Expected 400 for invalid datetime, got {result.status_code}"
         )
+
+    def test_measurement_high_frequency_and_duplicates(self, server_setup_for_class):
+        """Simulate production-like high-frequency measurement updates."""
+
+        server = server_setup_for_class["server"]
+
+        # ----------------------------------------------------------------------
+        # 1. Configure measurement keys
+        # ----------------------------------------------------------------------
+        config = {
+            "database": {
+                "provider": "LMDB",
+            },
+            "measurement": {
+                "pv_production_emr_keys": [
+                    "pv1_emr_kwh",
+                    "pv2_emr_kwh",
+                ],
+                "load_emr_keys": [
+                    "load1_emr_kwh",
+                    "load2_emr_kwh",
+                ],
+            }
+        }
+
+        result = requests.put(f"{server}/v1/config", json=config)
+        assert result.status_code == HTTPStatus.OK
+
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "pv1_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "pv2_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "load1_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "load2_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+
+        # ----------------------------------------------------------------------
+        # 2. Simulate high-frequency writes (1 Hz, mixed keys)
+        # ----------------------------------------------------------------------
+        base_time = "2026-04-10T00:00:00"
+
+        timestamps = [
+            "2026-04-10T00:00:16",
+            "2026-04-10T00:00:46",
+            "2026-04-10T00:01:46",
+            "2026-04-10T00:02:32",
+            "2026-04-10T00:02:32",  # duplicate
+            "2026-04-10T00:03:32",
+            "2026-04-10T00:03:32",  # duplicate
+        ]
+
+        test_cases = [
+            # valid
+            ("pv1_emr_kwh", -687),
+            ("pv2_emr_kwh", 0.76),
+            ("load1_emr_kwh", 500),
+            ("load2_emr_kwh", 0.0),
+
+            # invalid
+            ("invalid-key-1", 123),
+            ("invalid-key-2", 456),
+        ]
+
+        results = []
+
+        for ts in timestamps:
+            for key, value in test_cases:
+                response = requests.put(
+                    f"{server}/v1/measurement/value",
+                    params={
+                        "datetime": ts,  # NOTE: naive datetime like production
+                        "key": key,
+                        "value": str(value),
+                    },
+                )
+                results.append((ts, key, response.status_code))
+
+        result = requests.post(f"{server}/v1/admin/database/save")
+        assert result.status_code == HTTPStatus.OK
+
+        # ----------------------------------------------------------------------
+        # 3. Assertions: system must behave robustly
+        # ----------------------------------------------------------------------
+
+        # A. Invalid keys must consistently return 404
+        for ts, key, status in results:
+            if key.startswith("invalid"):
+                assert status == HTTPStatus.NOT_FOUND
+            else:
+                assert status != HTTPStatus.NOT_FOUND
+
+        # B. Valid keys must NEVER produce 500
+        for ts, key, status in results:
+            if key in ("pv1_emr_kwh", "pv2_emr_kwh"):
+                assert status != HTTPStatus.INTERNAL_SERVER_ERROR, (
+                    f"500 error for key={key}, ts={ts}"
+                )
+
+        # C. Duplicates must be handled gracefully (200 or 409 or similar, but not 500)
+        duplicate_failures = [
+            (ts, key, status)
+            for ts, key, status in results
+            if ts in ("2026-04-10T00:02:32", "2026-04-10T00:03:32")
+            and key == "pv1_emr_kwh"
+            and status == HTTPStatus.INTERNAL_SERVER_ERROR
+        ]
+
+        assert not duplicate_failures, f"Duplicate timestamp caused 500: {duplicate_failures}"
+
+        # ----------------------------------------------------------------------
+        # 4. Verify data integrity (no explosion / corruption)
+        # ----------------------------------------------------------------------
+        result = requests.get(
+            f"{server}/v1/measurement/series",
+            params={
+                "key": "pv1_emr_kwh",
+                "processing": "raw",
+            },
+        )
+        assert result.status_code == HTTPStatus.OK
+
+        data = result.json()["data"]
+
+        # Should not contain excessive duplicates
+        assert len(data) <= len(set(timestamps)), "Duplicate timestamps not handled properly"
+
+    @pytest.mark.parametrize("db_provider", ["LMDB", "SQLite", None])
+    def test_measurement_realtime_stream(self, db_provider, server_setup_for_class):
+        """Simulate real production stream: 1 Hz updates with jitter, duplicates, and out-of-order timestamps.
+
+        The 1 Hz timestamps are synthetic (one second apart, in the recent past),
+        so the test does not have to wait a real second between updates.
+        """
+
+        server = server_setup_for_class["server"]
+
+        # ----------------------------------------------------------------------
+        # 1. Configure measurement keys and measurement database
+        # ----------------------------------------------------------------------
+        config = {
+            "database": {
+                "provider": db_provider,
+            },
+            "measurement": {
+                "pv_production_emr_keys": ["pv1_emr_kwh"],
+                "load_emr_keys": ["load1_emr_kwh"],
+            }
+        }
+
+        result = requests.put(f"{server}/v1/config", json=config)
+        assert result.status_code == HTTPStatus.OK, f"Failed: {result.status_code} {result}"
+
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "pv1_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+        result = requests.delete(f"{server}/v1/measurement/range", params={"key": "load1_emr_kwh"})
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+
+        # ----------------------------------------------------------------------
+        # 2. Real-time simulation
+        # ----------------------------------------------------------------------
+        n_updates = 20
+        start = to_datetime().replace(microsecond=0).subtract(seconds=n_updates + 10)
+
+        sent_timestamps = []
+        errors = []
+
+        for i in range(n_updates):
+            now = start.add(seconds=i)
+
+            # --- main timestamp ---
+            ts = str(now)
+
+            # --- simulate normal write ---
+            response = requests.put(
+                f"{server}/v1/measurement/value",
+                params={
+                    "datetime": ts,
+                    "key": "pv1_emr_kwh",
+                    "value": str(random.uniform(0, 1000)),
+                },
+            )
+
+            if response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+                errors.append(("main", ts, response.text))
+
+            sent_timestamps.append(ts)
+
+            # ------------------------------------------------------------------
+            # Inject real-world problems
+            # ------------------------------------------------------------------
+
+            # 0. Other key
+            if random.random() < 0.5:
+                now_same_second = now.add(microseconds=430)
+                ts_same_second = str(now_same_second)
+                response = requests.put(
+                    f"{server}/v1/measurement/value",
+                    params={
+                        "datetime": ts_same_second,
+                        "key": "load1_emr_kwh",
+                        "value": str(random.uniform(0, 1000)),
+                    },
+                )
+                if response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+                    errors.append(("other", ts, response.text))
+
+
+            # 1. Duplicate timestamp (same second, slightly later)
+            if random.random() < 0.5:
+                time.sleep(0.05)  # slight delay
+                response = requests.put(
+                    f"{server}/v1/measurement/value",
+                    params={
+                        "datetime": ts,
+                        "key": "pv1_emr_kwh",
+                        "value": str(random.uniform(0, 1000)),
+                    },
+                )
+                if response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+                    errors.append(("duplicate", ts, response.text))
+
+            # 2. Out-of-order timestamp (older data arrives late)
+            if len(sent_timestamps) > 2 and random.random() < 0.5:
+                old_ts = random.choice(sent_timestamps[:-1])
+                response = requests.put(
+                    f"{server}/v1/measurement/value",
+                    params={
+                        "datetime": old_ts,
+                        "key": "pv1_emr_kwh",
+                        "value": str(random.uniform(0, 1000)),
+                    },
+                )
+                if response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+                    errors.append(("out_of_order", old_ts, response.text))
+
+            # 3. Same second burst (multiple writes in same second)
+            if random.random() < 0.5:
+                for _ in range(random.randint(2, 4)):
+                    response = requests.put(
+                        f"{server}/v1/measurement/value",
+                        params={
+                            "datetime": ts,
+                            "key": "pv1_emr_kwh",
+                            "value": str(random.uniform(0, 1000)),
+                        },
+                    )
+                    if response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR:
+                        errors.append(("burst", ts, response.text))
+
+            # 4. Assure database in memory data is saved to database
+            if i in (0, 4, 9, 14, 19):
+                response = requests.post(f"{server}/v1/admin/database/save")
+                assert response.status_code == HTTPStatus.OK
+
+        # ----------------------------------------------------------------------
+        # 3. Assertions
+        # ----------------------------------------------------------------------
+
+        assert not errors, f"500 errors occurred: {errors}"
+
+        # ----------------------------------------------------------------------
+        # 4. Verify resulting data
+        # ----------------------------------------------------------------------
+        result = requests.get(
+            f"{server}/v1/measurement/series",
+            params={
+                "key": "pv1_emr_kwh",
+                "processing": "raw",
+            },
+        )
+        assert result.status_code == HTTPStatus.OK
+
+        data = result.json()["data"]
+
+        # sanity: should not explode in size
+        assert len(data) == len(set(sent_timestamps))
+
+        parsed = [to_datetime(ts) for ts in data.keys()]
+        assert all(parsed[i] <= parsed[i+1] for i in range(len(parsed)-1)), \
+            "Timestamps are not sorted"
+
+        unique_keys = set(data.keys())
+        assert len(unique_keys) == len(data), \
+            "Duplicate timestamps detected in API output"
 
     def test_admin_cache(self, server_setup_for_class, is_system_test):
         """Test whether cache is reconstructed from cached files."""
@@ -454,3 +852,49 @@ class TestSystem:
             assert result.status_code == HTTPStatus.OK
             cache = result.json()
             assert cache == {}
+
+    def test_deprecated_strompreis(self, server_setup_for_class, is_system_test):
+        """Test deprecated /strompreis endpoint.
+
+        Deprecated /strompreis aggregates 15-minute spot prices to hourly means.
+        """
+        server = server_setup_for_class["server"]
+        eos_dir = server_setup_for_class["eos_dir"]
+        start_datetime = to_datetime().start_of("day")
+        end_datetime = start_datetime.add(days=2)
+
+        # Reset electricity market price
+        result = requests.delete(
+            f"{server}/v1/prediction/range",
+            params = {
+                "key": "elecprice_marketprice_wh",
+            }
+        )
+        assert result.status_code in (HTTPStatus.OK, HTTPStatus.NOT_FOUND)
+
+        if not is_system_test:
+            return
+
+        # Call /strompreis
+        result = requests.get(f"{server}/strompreis")
+        assert result.status_code == HTTPStatus.OK
+
+        strompreis_data = result.json()
+        assert len(strompreis_data) == 48
+
+        # Get the same data by v1 interface
+        result = requests.get(
+            f"{server}/v1/prediction/list",
+            params = {
+                "key": "elecprice_marketprice_wh",
+                "start_datetime": to_datetime(start_datetime, as_string=True),
+                "end_datetime": to_datetime(end_datetime, as_string=True),
+                "interval" : "1 hour",
+                "fill_method" : "ffill",
+                "resample_method" : "interval_mean",
+            }
+        )
+        assert result.status_code == HTTPStatus.OK
+
+        v1_data = result.json()
+        assert strompreis_data == pytest.approx(v1_data)

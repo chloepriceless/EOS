@@ -5,30 +5,86 @@ from typing import Any, List, Optional, Self
 from pydantic import Field, computed_field, field_validator, model_validator
 
 from akkudoktoreos.config.configabc import SettingsBaseModel
-from akkudoktoreos.core.coreabc import get_prediction
+from akkudoktoreos.prediction.pvakkuadapt import (
+    PVForecastAdaptiveAkkudoktorCommonSettings,
+)
 from akkudoktoreos.prediction.pvforecastabc import PVForecastProvider
+from akkudoktoreos.prediction.pvforecastakkudoktorlocal import (
+    PVForecastAkkudoktorLocalCommonSettings,
+    normalize_akkudoktor_settings,
+)
+from akkudoktoreos.prediction.pvforecastforecastsolar import (
+    PVForecastForecastSolarCommonSettings,
+)
+from akkudoktoreos.prediction.pvforecasthomeassistant import (
+    PVForecastHomeAssistantCommonSettings,
+)
 from akkudoktoreos.prediction.pvforecastimport import PVForecastImportCommonSettings
+from akkudoktoreos.prediction.pvforecastpvlib import PVForecastPVLibCommonSettings
+from akkudoktoreos.prediction.pvforecastpvnode import PVForecastPVNodeCommonSettings
+from akkudoktoreos.prediction.pvforecastsolcast import PVForecastSolcastCommonSettings
 from akkudoktoreos.prediction.pvforecastvrm import PVForecastVrmCommonSettings
 
 
 def pvforecast_provider_ids() -> list[str]:
     """Valid PV forecast providers."""
-    try:
-        prediction_eos = get_prediction()
-    except:
-        # Prediction may not be initialized
-        # Return at least provider used in example
-        return ["PVForecastAkkudoktor", "PVForecastImport", "PVForecastVrm"]
+    # From the provider classes: valid also while the configuration is created,
+    # before the prediction instance exists.
+    from akkudoktoreos.prediction.prediction import prediction_provider_ids
 
-    return [
-        provider.provider_id()
-        for provider in prediction_eos.providers
-        if isinstance(provider, PVForecastProvider)
-    ]
+    return prediction_provider_ids(PVForecastProvider)
 
 
 class PVForecastPlaneSetting(SettingsBaseModel):
     """PV Forecast Plane Configuration."""
+
+    name: Optional[str] = Field(
+        default=None, description="Readable PV string name.", examples=[None]
+    )
+    measurement_key: Optional[str] = Field(
+        default=None,
+        description="Matching EOS power measurement key for adaptive learning.",
+        examples=[None],
+    )
+    nowcast_reference: bool = Field(
+        default=False, description="Use this independent array as a local weather reference."
+    )
+    curtailment_sensitive: bool = Field(
+        default=False,
+        description="Battery-full curtailment possible; exclude from unrestricted weather learning.",
+    )
+    parameters_estimated: bool = Field(
+        default=False,
+        description="Geometry and peak power are effective fitted model estimates, not verified nameplate data.",
+    )
+    correction_group: Optional[str] = Field(
+        default=None,
+        examples=[None],
+        min_length=1,
+        max_length=128,
+        description="Optional group of planes sharing short-term validation. Unset independent references share one group; other planes are separate.",
+    )
+    curtailment_key: Optional[str] = Field(
+        default=None,
+        examples=[None],
+        min_length=1,
+        max_length=128,
+        description="Optional measured flag: 0 explicitly unrestricted, 1 curtailed. Missing or stale flags never authorize learning a curtailment-sensitive plane.",
+    )
+    learning_guard_key: Optional[str] = Field(
+        default=None,
+        examples=[None],
+        min_length=1,
+        max_length=128,
+        description="Optional site-specific positive learning guard, e.g. battery SoC, as an alternative to a binary curtailment flag.",
+    )
+    learning_guard_max: Optional[float] = Field(
+        default=None,
+        examples=[None],
+        allow_inf_nan=False,
+        description="Learn only while every supported guard value is below this bound. This is an explicit site assumption, not automatic curtailment detection.",
+    )
+    learning_guard_max_gap_seconds: int = Field(default=600, ge=1, le=3600)
 
     # latitude: Optional[float] = Field(default=None, json_schema_extra={ "description": "Latitude in decimal degrees, between -90 and 90, north is positive (ISO 19115) (°)" })
     surface_tilt: Optional[float] = Field(
@@ -70,7 +126,7 @@ class PVForecastPlaneSetting(SettingsBaseModel):
         },
     )
     mountingplace: Optional[str] = Field(
-        default="free",
+        default="building",
         json_schema_extra={
             "description": "Type of mounting for PV system. Options are 'free' for free-standing and 'building' for building-integrated."
         },
@@ -102,7 +158,7 @@ class PVForecastPlaneSetting(SettingsBaseModel):
         },
     )
     albedo: Optional[float] = Field(
-        default=None,
+        default=0.2,
         json_schema_extra={
             "description": "Proportion of the light hitting the ground that it reflects back.",
             "examples": [None],
@@ -146,6 +202,15 @@ class PVForecastPlaneSetting(SettingsBaseModel):
 
     @model_validator(mode="after")
     def validate_list_length(self) -> Self:
+        if bool(self.learning_guard_key) != (self.learning_guard_max is not None):
+            raise ValueError("A learning guard requires both a key and an explicit upper bound.")
+        if self.curtailment_key and self.learning_guard_key:
+            raise ValueError("Use either a curtailment flag or a site-specific learning guard.")
+        if self.measurement_key and self.measurement_key in (
+            self.curtailment_key,
+            self.learning_guard_key,
+        ):
+            raise ValueError("Power and learning-status measurements must use distinct keys.")
         # Check if either attribute is set and add to active planes
         if self.trackingtype == 2:
             # Tilt angle from horizontal plane is ignored for two-axis tracking.
@@ -168,19 +233,6 @@ class PVForecastPlaneSetting(SettingsBaseModel):
         return pvtechchoice
 
 
-class PVForecastCommonProviderSettings(SettingsBaseModel):
-    """PV Forecast Provider Configuration."""
-
-    PVForecastImport: Optional[PVForecastImportCommonSettings] = Field(
-        default=None,
-        json_schema_extra={"description": "PVForecastImport settings", "examples": [None]},
-    )
-    PVForecastVrm: Optional[PVForecastVrmCommonSettings] = Field(
-        default=None,
-        json_schema_extra={"description": "PVForecastVrm settings", "examples": [None]},
-    )
-
-
 class PVForecastCommonSettings(SettingsBaseModel):
     """PV Forecast Configuration."""
 
@@ -197,18 +249,51 @@ class PVForecastCommonSettings(SettingsBaseModel):
         },
     )
 
-    provider_settings: PVForecastCommonProviderSettings = Field(
-        default_factory=PVForecastCommonProviderSettings,
+    akkudoktor: PVForecastAkkudoktorLocalCommonSettings = Field(
+        default_factory=PVForecastAkkudoktorLocalCommonSettings,
         json_schema_extra={
-            "description": "Provider settings",
-            "examples": [
-                # Example 1: Empty/default settings (all providers None)
-                {
-                    "PVForecastImport": None,
-                    "PVForecastVrm": None,
-                },
-            ],
+            "description": "Akkudoktor forecast backend and local calibration settings",
         },
+    )
+
+    adaptive: PVForecastAdaptiveAkkudoktorCommonSettings = Field(
+        default_factory=PVForecastAdaptiveAkkudoktorCommonSettings,
+        description="Adaptive Akkudoktor: configure string measurements and independent reference flags on the planes.",
+    )
+
+    pvforecastimport: PVForecastImportCommonSettings = Field(
+        default_factory=PVForecastImportCommonSettings,
+        json_schema_extra={"description": "PV forecast import provider settings"},
+    )
+
+    vrm: PVForecastVrmCommonSettings = Field(
+        default_factory=PVForecastVrmCommonSettings,
+        json_schema_extra={"description": "Victron Remote Management (VRM) provider settings"},
+    )
+
+    homeassistant: PVForecastHomeAssistantCommonSettings = Field(
+        default_factory=PVForecastHomeAssistantCommonSettings,
+        json_schema_extra={"description": "Home Assistant provider settings"},
+    )
+
+    pvlib: PVForecastPVLibCommonSettings = Field(
+        default_factory=PVForecastPVLibCommonSettings,
+        json_schema_extra={"description": "PVLib provider settings"},
+    )
+
+    pvnode: PVForecastPVNodeCommonSettings = Field(
+        default_factory=PVForecastPVNodeCommonSettings,
+        json_schema_extra={"description": "PVNode provider settings"},
+    )
+
+    forecastsolar: PVForecastForecastSolarCommonSettings = Field(
+        default_factory=PVForecastForecastSolarCommonSettings,
+        json_schema_extra={"description": "ForecastSolar provider settings"},
+    )
+
+    solcast: PVForecastSolcastCommonSettings = Field(
+        default_factory=PVForecastSolcastCommonSettings,
+        json_schema_extra={"description": "Solcast provider settings"},
     )
 
     planes: Optional[list[PVForecastPlaneSetting]] = Field(
@@ -274,6 +359,12 @@ class PVForecastCommonSettings(SettingsBaseModel):
         return pvforecast_provider_ids()
 
     # Validators
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_local_akkudoktor_settings(cls, data: Any) -> Any:
+        """Accept the feature branch's local backend configuration."""
+        return normalize_akkudoktor_settings(data)
+
     @field_validator("provider", mode="after")
     @classmethod
     def validate_provider(cls, value: Optional[str]) -> Optional[str]:

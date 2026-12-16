@@ -4,6 +4,588 @@ All notable changes to the akkudoktoreos project will be documented in this file
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+- **Removed devices stay removed.** Devices left out of a group set with
+  `PUT /v1/config/devices/<group>` no longer come back with the next configuration update. The same
+  applies to other groups, e.g. `thermal/zones`, `measurement/channels` and
+  `optimization/penalties`. EOS refuses to remove a zone or channel that other settings need.
+  A former `max_grid_import_power_w` of a removed or replaced inverter stays as
+  `devices.grid_connection.import_limit_w`.
+
+### Planning and control
+
+- **Battery limits.** Discharge limits still apply when only charging is inhibited, e.g. in
+  frost. Charge levels below `min_charge_power_w` are not planned. Energy above the operating
+  ceiling is used, and a battery below its minimum no longer lowers the value of the others. The
+  mandatory hold of a full charge no longer stops the planning. The planning
+  respects what a battery profile says about values outside its range and about interpolation.
+- **Forecast tail.** The import limit, charge levels and discharge ceilings also apply after the
+  control horizon. The tail ends before negative PV or load forecasts.
+- **Appliances and vehicles.** The OFF instruction is sent at the actual end of a run, and the gap
+  to the next cycle counts from there. `min_soc_max_duration_h` counts from the planning time.
+  Cycles whose numbers have a gap keep their windows.
+- **Heat.** Heat pumps without a minimum modulation map heat. Each source keeps its own shortfall
+  prices, and thermal plans can have more than 384 slots.
+- **Device ids.** Ids containing `@` keep their own Node-RED values. EOS stops the planning if the
+  results of two devices would have the same name.
+
+### Forecasts and measurements
+
+- **Prices.** Quarter-hour fees apply to hourly market prices, so hourly sources now give four
+  values per hour for `elecprice_marketprice_wh` and `feed_in_tariff_wh`. Forecasts start directly
+  after the last published price. Prices of a former bidding zone or SMARD series are dropped,
+  and `FeedInTariffSMARD` uses the SMARD settings of its zone. Mirrored feed-in prices and
+  dvhub.online follow a change of the bidding zone at once. Intervals without a price at
+  dvhub.online, also withdrawn ones, stay missing, and hourly Tibber feed-in prices are rejected.
+- **Weather and PV.** The units of the Open-Meteo pressure and wind speed and of the PVLib wind
+  speed are correct. A changed resolution replaces the former PV values, also for
+  `PVForecastHomeAssistant`. A forced update of a single PV provider also works if another provider
+  is configured.
+- **Import.** `FeedInTariffImport` reads its import file. Clearing a fixed schedule ends the
+  former price, tariff or fee.
+- **Measurements and database.** Invalid device readings are ignored, and valid ones count for a
+  full hour. The database keeps the whole retention period and values written during a vacuum.
+  Failed saves are reported and keep the previous file. `date_time` cannot be deleted as a value.
+- Provider requests no longer block the server and are cached independently of stored forecasts.
+
+### Configuration
+
+- Empty time windows, database jobs switched off with `null` and long durations survive saving. A
+  failed save keeps the old file.
+- Reverting to a backup also restores default values and removes devices the backup does not hold,
+  also after the configuration file was saved or edited.
+- **Local times.** Times without a UTC offset in REST requests for measurements, predictions and
+  heat source blocks and in vehicle, appliance and heat source settings are local times of the configured location, not of the host. When a backup or an
+  older configuration file is loaded, its own location counts. Without a time zone for the
+  location, they are UTC. A heat source block must end after its start.
+- **Durations.** A text that is not understood completely, e.g. `1 hour foo`, is refused instead of
+  shortened, and `1 hour 30 min` is 90 minutes. Such a value in a configuration has to be corrected.
+- A latitude or longitude of 0 is a valid location.
+- `ems.startup_delay` is respected.
+- A directory in `EOS_CONFIG_DIR` that does not exist is created for a new configuration file, if
+  the path is absolute.
+
+### REST API and EOSdash
+
+- `POST /v1/prediction/update` answers with 503 if a provider fails. Updating one provider no
+  longer updates the others and the adapters.
+- `/strompreis`, `/pvforecast`, `/gesamtlast` and `/gesamtlast_simple` no longer change the
+  configuration and always return 48 hourly values, also when the clock is changed. `/strompreis`
+  includes the configured fees, a fixed schedule for all 48 hours. `/gesamtlast` stores measurements only if `gesamtlast_emr` is a
+  configured measurement key.
+- `POST /v1/admin/cache/load` loads the cache instead of saving it, and
+  `POST /v1/admin/database/save` reports measurements that could not be saved.
+- `GET /v1/logging/log` filters by `level`, `contains`, `from_time` and `to_time` instead of
+  returning nothing, and `tail=true` returns the newest matching entries. The `regex` filter is
+  removed: it never returned entries, and a user-supplied pattern could keep a server thread busy
+  for minutes; use `contains` ([#1602](https://github.com/Akkudoktor-EOS/EOS/issues/1602)).
+- `GET /v1/health` reports no last run (`null`) before the first one, instead of the current time.
+- `GET /v1/prediction/dataframe` answers 400 for an invalid time or interval.
+- `GET /v1/logging/log` answers 404 if the log file is missing.
+- The search of the EOSdash configuration page works.
+- The cache actions **Clear all** and **Clear expired** on the EOSdash Admin page show their
+  result.
+- `POST /v1/admin/server/shutdown` and `/restart` no longer log "Task exception was never
+  retrieved" with a traceback. EOS now ends on its own signal like on `SIGTERM`, running its
+  normal shutdown. Started directly on Linux or macOS, the exit status is that of `SIGTERM`
+  (143) instead of 0; in the Docker image and on Windows it stays 0.
+- The Home Assistant templates for the state of charge become unavailable without a reading,
+  instead of reporting 0% or 100%.
+- The EOSdash plan shows both hours when daylight saving time ends and works without presence
+  history.
+
+### Security
+
+- Logs and error messages no longer contain provider credentials.
+- EOSdash no longer shows submitted secrets to other visitors, runs no actions for links, keeps
+  ingress paths per visitor and exports only into its export directory.
+- EOS and EOSdash do not start as root if they cannot switch to the configured user.
+
+## 0.4.0
+
+**OHMRAKEL42 ran 37× and 7.7× faster in two planning benchmarks.**
+
+| 24-hour optimization | GENETIC (0.4.0rc3) | OHMRAKEL42 | Speedup |
+| --- | ---: | ---: | ---: |
+| PV and home battery | 47.6 s | 1.29 s | 37× |
+| PV, home battery and electric vehicle | 64.8 s | 8.46 s | 7.7× |
+
+The benchmark measured the full `POST /v1/optimize` response in-process on the same
+Intel Core i9-12900H core. Both versions received the same synthetic forecasts and used
+96 quarter-hour slots. Times are medians of four runs after one warm-up run. GENETIC
+used 300 individuals, 400 generations and one worker.
+
+### Planning and control
+
+- **New optimization algorithm for electricity and heat.** OHMRAKEL42 plans batteries,
+  electric vehicles, appliances and heat pumps together. It improves the schedule one
+  device at a time against the cost of the whole system. This supports nonlinear device
+  behavior such as load-dependent inverter efficiency. Heat optimization uses a linear
+  subproblem. [OHMRAKEL42 documentation](docs/akkudoktoreos/optimohmrakel42.md)
+- **Quarter-hour prices and direct marketing.** EOS supports 15-minute planning, dynamic
+  prices and feed-in tariffs, and scheduled battery exports when direct marketing is enabled.
+- **More control over batteries and appliances.** An optional battery reserve keeps energy
+  available for unplanned consumption. An external counter can confirm completion of a
+  periodic full charge. Planned appliance cycles can start when their first slot is already
+  in progress if the full cycle still fits.
+  [#1630](https://github.com/Akkudoktor-EOS/EOS/pull/1630),
+  [#1554](https://github.com/Akkudoktor-EOS/EOS/pull/1554),
+  [#1639](https://github.com/Akkudoktor-EOS/EOS/pull/1639)
+
+### Forecasts and setup
+
+- **Local PV forecasts** adapt to measured production and can account for snow on the modules.
+  Snow coverage confirmed by measurements persists through brief dips in modeled snow depth.
+  The DE-LU electricity price forecast covers days D+2 to D+5 and can show uncertainty after
+  enough forecast errors have been recorded. Model v3 uses the price level of normal hours
+  to anchor forecasts for normal hours.
+  [Forecast documentation](docs/akkudoktoreos/prediction.md),
+  [#1657](https://github.com/Akkudoktor-EOS/EOS/pull/1657)
+- **Optional heat-pump defrosting costs** account for the expected additional electricity in
+  cold, humid weather. [#1615](https://github.com/Akkudoktor-EOS/EOS/pull/1615)
+- **Device profiles and EOSdash setup** make limits and efficiencies configurable and add
+  device timelines and a profile editor. Measurement APIs report data quality and coverage.
+  Configuration API responses mask stored secrets.
+  [#1628](https://github.com/Akkudoktor-EOS/EOS/pull/1628)
+- **Home Assistant and EOSdash reliability.** The Home Assistant adapter skips unavailable
+  measurements. EOS shuts down the EOSdash process it started when EOS stops or restarts.
+  [#1650](https://github.com/Akkudoktor-EOS/EOS/pull/1650),
+  [#1659](https://github.com/Akkudoktor-EOS/EOS/pull/1659)
+
+### Upgrading
+
+- EOS migrates supported GENETIC and GENETIC0 settings to `optimization`. The existing
+  optimization endpoints remain available during their deprecation period.
+  [Migration details](#ohmrakel42-cutover)
+- Keep the `ElecFee` consumption fees at zero with Tibber. Its `total` electricity price
+  already includes taxes and grid charges. Price history is refilled after the upgrade.
+  Tibber requests seven days of quarter-hour prices and Akkudoktor requests 35 days.
+  [#1619](https://github.com/Akkudoktor-EOS/EOS/pull/1619)
+- The DE-LU electricity price forecast retrains saved monthly models once after the
+  scikit-learn upgrade. [#1625](https://github.com/Akkudoktor-EOS/EOS/pull/1625)
+
+## 0.4.0rc7
+
+### Fixed
+
+- The local PV forecast keeps snow coverage that measured production confirmed when the
+  modelled ground snow depth dips below `snow_threshold_depth_cm` for a few hours. Before, one
+  such row cleared the modules in the forecast until the next daylight measurement
+  ([#1607](https://github.com/Akkudoktor-EOS/EOS/issues/1607)).
+- The Home Assistant adapter skips a measurement entity that is `unavailable`, `unknown` or `none`
+  instead of logging an error on every run. This applies to device measurements and the load, grid
+  export, grid import and PV production energy meter readings. Other non-numeric states are still
+  reported as errors.
+  [#1650](https://github.com/Akkudoktor-EOS/EOS/pull/1650)
+- EOS stops the EOSdash process it started when EOS shuts down or restarts. Before, EOSdash
+  kept running without its parent on the dashboard port, and after a restart the new EOSdash
+  waited up to 120 seconds for the port.
+  [#1659](https://github.com/Akkudoktor-EOS/EOS/pull/1659)
+
+## 0.4.0rc6
+
+### Fixed
+
+- OHMRAKEL42 lets a home appliance cycle start at the planning time within the first slot when
+  its windows, earliest start and deadline allow the full run from then on. Before, a cycle
+  planned for the next slot was moved to a later slot by every following run, which plans a
+  little after its slot began, and the built-in adapters never dispatched it. A start within the
+  first two minutes of the slot counts as a start at the slot start. A daily cycle that
+  no longer fits today's open window is reported (`appliance_cycles_reduced`) also when the
+  next day's run is planned; before, it was dropped without a warning.
+  [#1639](https://github.com/Akkudoktor-EOS/EOS/pull/1639)
+
+## 0.4.0rc5
+
+### Added
+
+- **Battery reserve for unplanned consumption.** A stationary battery can keep
+  `reserve_soc_percentage` within `reserve_soc_time_windows` (default 06:00-22:00 local time;
+  the reserve is off by default). OHMRAKEL42 reaches the reserve by each window start, charged
+  from PV or in the cheapest grid slots, and stops planned discharge, export and peak shaving
+  at the reserve. The battery still covers unplanned consumption down to its minimum SoC.
+  `optimization.penalties.battery_reserve_miss` prices a missed reserve.
+  [#1630](https://github.com/Akkudoktor-EOS/EOS/pull/1630)
+- **External completion of the periodic full charge.** With `full_charge_completion:
+  measurement`, a script that talks to the battery management system confirms the full charge
+  by incrementing the measurement `<device_id>-full-charge-completed`. Until then EOS holds the
+  battery full, at most `full_charge_max_hold_hours` (default 12 h). `full_charge_hold_hours`
+  lets the plan place charging and holding in cheap hours or under PV.
+  [#1554](https://github.com/Akkudoktor-EOS/EOS/pull/1554)
+
+### Fixed
+
+- Configuration responses of the REST API mask secrets such as tokens, API keys and passwords
+  as `***`. A masked value written back leaves the stored secret unchanged.
+  [#1628](https://github.com/Akkudoktor-EOS/EOS/pull/1628)
+- ClearOutside forecasts are read in the location's time zone.
+  [#1606](https://github.com/Akkudoktor-EOS/EOS/pull/1606)
+- A battery that shaves peaks stays within the grid import limit when it charges with an
+  efficiency curve, and appliance deadlines compare correctly across daylight saving time
+  changes. [#1631](https://github.com/Akkudoktor-EOS/EOS/pull/1631)
+
+### Dependencies
+
+- python-fasthtml 0.15.2. EOSdash keeps htmx 2.
+  [#1632](https://github.com/Akkudoktor-EOS/EOS/pull/1632)
+- pandas 3.1.1, pydantic 2.14.4, pydantic-settings 2.16.3 (symlinks that lead out of a
+  configured secrets directory are skipped), commitizen 4.19.4 and pytest 9.2.0.
+  [#1633](https://github.com/Akkudoktor-EOS/EOS/pull/1633)
+- scikit-learn 1.9.1 for the DE-LU electricity price forecast. The forecast changes slightly
+  with equal accuracy. Saved monthly models of the previous version cannot be read and are
+  retrained once after the upgrade. [#1625](https://github.com/Akkudoktor-EOS/EOS/pull/1625)
+- babel 2.19.0, mdit-py-plugins 0.7.0 and platformdirs 4.14.9.
+
+## 0.4.0rc4
+
+**OHMRAKEL42 is up to 37 times as fast as GENETIC in the benchmark.**
+
+| 24-hour optimization | GENETIC (0.4.0rc3) | OHMRAKEL42 | Speedup |
+| --- | ---: | ---: | ---: |
+| PV and home battery | 47.6 s | 1.29 s | 37× |
+| PV, home battery and electric vehicle | 64.8 s | 8.46 s | 7.7× |
+
+The benchmark measured the full `POST /v1/optimize` response in-process on the same Intel Core
+i9-12900H core for both versions. Both received the same synthetic forecasts and calculated 96
+quarter-hour control slots. Times are medians of four runs after one warm-up run. GENETIC used
+300 individuals, 400 generations and one worker.
+
+### Highlights since 0.3.0
+
+- **A new optimization algorithm for electricity and heat.** OHMRAKEL42 optimizes batteries,
+  electric vehicles, appliances and heat pumps together. More devices, deadlines, tariffs and
+  power limits increase the number of possible schedules. The algorithm improves the schedule
+  one device at a time and evaluates each change against the cost of the whole system. It can
+  account for nonlinear characteristics such as load-dependent inverter efficiency. Heat
+  optimization remains a linear subproblem. [OHMRAKEL42](docs/akkudoktoreos/optimohmrakel42.md)
+- **Quarter-hour prices and direct marketing.** EOS supports 15-minute optimization, dynamic
+  prices and feed-in tariffs, and scheduled battery exports when direct marketing is enabled.
+- **More PV and electricity price forecasts.** EOS can calculate PV production locally and
+  adapt forecasts to measured production. Its local Akkudoktor PV forecast can optionally
+  account for snow on the modules. The weather-based DE-LU price forecast covers days D+2 to
+  D+5 and can report uncertainty once enough forecast errors are available. Model v3 uses the
+  price level of normal hours to anchor forecasts for normal hours.
+  [Forecasts](docs/akkudoktoreos/prediction.md)
+- **Optional heat-pump defrosting costs.** The heat optimization can account for the expected
+  additional electricity for defrosting in cold, humid weather.
+- **Profiles and a clearer dashboard.** Battery and inverter profiles describe limits and
+  efficiencies. EOSdash offers a guided setup, a timeline by device and a profile editor.
+  Measurement APIs report data quality and coverage.
+
+### Electricity prices and fees after upgrading
+
+- Configured `ElecFee` fees now apply to Tibber electricity prices and the Tibber,
+  Akkudoktor and dvhub.online feed-in tariffs. Tibber's `total` price already includes taxes
+  and grid charges. Keep all `ElecFee` consumption fees at zero when using Tibber.
+- The price providers refill the history used for forecasting after the upgrade. Tibber
+  retrieves seven days of quarter-hour prices and Akkudoktor requests 35 days.
+  [#1619](https://github.com/Akkudoktor-EOS/EOS/pull/1619)
+
+### OHMRAKEL42 cutover
+
+- OHMRAKEL42 is the sole planner for batteries, vehicles, appliances and heat pumps.
+  Periodic runs and existing optimization endpoints use it. Startup migrates planning
+  settings from the selected GENETIC or GENETIC0 section into `optimization`.
+- The migration keeps all device settings of 0.4.0rc3: the efficiencies, the efficiency
+  curve and `ac_charge_limits_total_charge` move to `profile_adjustment`. An AC to DC
+  efficiency of 0 still locks AC charging, whatever `max_ac_charge_power_w` is. Batteries
+  use the profile `legacy-flat`, which has no limits of its own. The lowest
+  `max_grid_import_power_w` of PR #1531 becomes `devices/grid_connection/import_limit_w`.
+- If a device can not be migrated, e.g. because of an import limit of 0, nothing is
+  migrated and the file is kept. EOS then starts, but it does not plan and saves nothing
+  until the file is corrected. If only the migrated file can not be written, EOS uses its
+  settings.
+- The REST API and the environment variables accept the device fields of 0.4.0rc3 and the
+  planning fields of `optimization/genetic`. A value that can not be converted
+  unambiguously is refused, e.g. with status 400, and changes nothing. This includes a
+  device with its own profile or limits, which the former fields can not express, and an
+  import limit above the current one.
+- `grid_export_rates: []`, which disables the grid export of a battery, is saved.
+- POST /v1/optimize keeps its configured-device interface. POST /optimize continues
+  to accept hourly requests during its deprecation period.
+- The GENETIC and GENETIC0 solution URLs return stored OHMRAKEL42 results in their
+  historical response formats. GENETIC0 also serves the latest hourly `POST /optimize`
+  result until a newer configuration-based plan is published. A plan that the requested
+  format cannot represent returns HTTP 409. The native solution retains device-level controls.
+- The historical PDF URLs serve OHMRAKEL42 summaries during their deprecation
+  period. Their removal version is pending.
+- Battery adapters use binary discharge by default. A capable adapter can opt in to
+  staged discharge per battery.
+- The compiled optimizer functions cached on disk are no longer reused after a change in
+  another source file. Before, EOS could plan with outdated code after an update if the
+  cache was kept, e.g. with `NUMBA_CACHE_DIR` on a persistent volume.
+- A home appliance whose cycles do not fit its windows, deadline and the horizon no longer
+  cancels the whole plan. EOS plans as many of its cycles as fit or leaves it out, and keeps a
+  run in progress. The warnings `appliance_not_planned` and `appliance_cycles_reduced` of the
+  solution name it. `POST /v1/optimize` still answers with 503 and the cause, as its response
+  has no warnings.
+- EOS repeats fewer cycles of home appliances: a cycle that the completed runs may already
+  have served is not planned, as far as the reports and windows tell. Repeated runs are
+  still possible, see the known limits in the documentation of the home appliance. Above
+  8 cycles per appliance or 10 home appliances, a stricter rule applies and the warning
+  `appliance_rule_strict` names the appliance.
+- An invalid count of completed cycles no longer counts as 0. EOS uses the last valid count
+  of the day, or takes all cycles as completed if the count is too high. Without a valid
+  count, only a run in progress of this appliance is planned. The warning
+  `appliance_count_invalid` names the appliance. The other devices are still planned, except by
+  `POST /v1/optimize`, which answers with 503. 0.4.0rc3 makes no new plan in this case and answers
+  `POST /v1/optimize` with 503 as well; the development version counted such a value as 0. The
+  deprecated `POST /optimize` does not read the count.
+- If several starts of a home appliance are reported since the last `0`, the newest start is
+  the run in progress, for DAILY appliances as well. Before, it was the start reported last.
+  Ambiguous overlapping runs of a ONCE appliance all count, so a cycle is left out rather than
+  repeated. The same applies to a completed run without a reported start that may have begun on
+  the day before. A run of a ONCE appliance that ends exactly at midnight counts for the new
+  day. Reporting a count of `0` each morning avoids most of these left out cycles.
+- Time windows, the planning of home appliances and their completed cycles use the right day
+  in time zones that skip midnight at a time change, e.g. America/Santiago and America/Havana.
+  A window could open on the wrong day, and a cycle could run twice. Time zones that do not
+  change the clock at midnight are not affected.
+- Optimization works in the Docker image again. It failed on every run because the cache of
+  the compiled functions was not writable after EOS switched to the user `eos`. The server
+  now keeps it in the folder `numba` of its cache folder; `NUMBA_CACHE_DIR` still takes
+  precedence. If no folder is writable or a cache file is damaged, EOS logs a warning and
+  compiles the functions again.
+- Electric vehicles have an optional earliest charge start (`charge_start_datetime`),
+  e.g. for a vehicle that is not plugged in yet.
+- Electric vehicles have optional value steps (`soc_value_steps`): energy above
+  `min_soc_percentage` gets a value, so the vehicle also charges beyond its target where
+  that is cheap, up to `max_soc_percentage`.
+- Batteries have an optional peak shaving (`adapter_supports_peak_shaving`). With a grid
+  import limit, a battery the plan holds still covers the import above the limit, and its
+  grid charging is cut to the limit. Its instructions then carry the limit in the new optional
+  `peak_shaving_threshold_w`, also for Home Assistant and Node-RED. Without it nothing
+  changes.
+- Batteries and electric vehicles have an optional `charge_power_step_w`. With a grid import
+  limit, the plan can then charge with every multiple of it that fits the limit, between the
+  smallest and the largest positive charge rate. Without it nothing changes.
+- An empty SoC range of a battery is an error now. It was replaced by the technical bounds
+  of the battery profile, so the plan could discharge the battery below its configured
+  minimum. Now the run ends without a new plan and names the battery and the conflict.
+  The plan and solution of the last successful run stay available and the adapters send no
+  new command for the failed run. Clients can check `generated_at` for freshness. The last
+  plan expires at `valid_until`, its exclusive horizon end.
+- Electric vehicles are never charged above their maximum SoC. A minimum above the maximum
+  or a range below the technical bounds of the profile is an error now, and the run ends
+  without a new plan.
+- A value that is refused with 400 for a single configuration path is not used any more.
+- The former search settings and the algorithm are accepted and checked in all sources as
+  in 0.4.0rc3, but have no effect. EOS logs once per setting that it is ignored.
+- Reading the algorithm returns `OHMRAKEL42`. Old single-field paths for planning and
+  device settings with a current equivalent return the active value. Old search settings
+  such as `genetic/seed` have no current value and return HTTP 400 when read.
+- An inverter that its profile derates to zero power is planned with 0 W and the warning
+  `inverter_no_power`. It was planned with its power at 45 °C.
+- The solution column `genetic_battery_grid_export_allowed_factor` holds the planned export
+  level, e.g. 0.5, instead of 1. A Home Assistant entity that publishes it shows the level.
+- `POST /v1/optimize` builds and checks its response before the plan is published. If that
+  fails, it answers with 503, and the last plan stays. The plan was published before.
+
+### Before upgrading
+
+Back up the configuration and stored data. EOS now uses device IDs in configuration paths.
+Check those IDs in Home Assistant automations, Node-RED flows and custom scripts, then verify
+the profile adjustments, tariff units, battery measurements and device instructions in a
+completed plan. See the [upgrade guide](docs/akkudoktoreos/upgrade-ohmrakel42.md).
+
+### Added
+
+#### Energy planning
+
+- Planning at 15- or 60-minute intervals, timestamp-aligned reuse of
+  previous plans, explicitly enabled battery export, EV deadlines and flexible consumers.
+- Forecast continuation and AUTO/FIXED valuation of energy left in the battery, separate
+  from battery wear costs. Continuation helps choose the plan; it does not add commands
+  beyond the configured control horizon.
+- Optional `ems.notify_url`: EOS sends an HTTP POST with a small JSON event after every
+  completed optimization, so a client can fetch the new plan right away instead of polling.
+- Configuration-driven `POST /v1/optimize` and a PDF report of the latest stored plan.
+- Optional periodic full charge of a stationary battery, e.g. to recalibrate an LFP
+  battery: `full_charge_soc_percentage` and `full_charge_allow_grid` of the battery, and the
+  interval and detection threshold from the battery profile or its `profile_adjustment`
+  (`full_charge_interval_days`, unset = off; `full_charge_detect_percentage`). The last full
+  charge is taken from the measured state of charge.
+- Time windows (e.g. for flexible loads and fixed prices) accept `month` (1–12) and an explicit
+  `end_time`. A wall-clock `end_time` stays correct across DST changes, unlike a fixed `duration`,
+  which becomes optional.
+
+#### Devices
+
+- Battery profiles: a profile describes a battery model, with charge and discharge limit maps
+  over temperature and state of charge, efficiency curves over the C-rate, technical SoC bounds,
+  hard temperature cutoffs and, for a model, its nominal capacity and power limits. A battery or
+  electric vehicle selects it by `battery_profile` (default: the packaged `generic-lfp`) and
+  sets the differences of the installed unit in `profile_adjustment` (capacity, power limits of
+  the installation, periodic full charge). The effective values are resolved at the measured
+  temperature, SoC and power and shown as `effective_*` fields. OHMRAKEL42 simulates the battery
+  with the limits and efficiencies of the profile over the SoC.
+- Inverter profiles: nominal AC power, DC→AC and AC→DC efficiency curves over the load, the AC
+  charge power limit of the model and an optional power derating over the ambient temperature
+  (measurement key `<device_id>-temperature-degc`). An inverter selects it by `inverter_profile`
+  (default: the packaged `generic-hybrid`) and sets `nominal_power_w`, `max_power_w` and
+  `max_ac_charge_power_w` in `profile_adjustment`; an AC charge limit of 0 disables AC charging.
+  The simulation uses the load-dependent efficiency of the profile.
+- User profiles are stored in the user data directory and override packaged profiles of the
+  same name. The REST API `/v1/profile` lists, reads (document and JSON schema), saves and
+  deletes profiles; saved profiles apply at once.
+- A missing, unreadable or invalid profile never cancels an optimization run: the packaged
+  generic profile, and the former defaults if that is not usable either, are used and an error
+  is logged.
+
+#### Predictions and providers
+
+- Electricity price provider `ElecPriceTibber`.
+- Feed-in tariff providers: `FeedInTariffEnergyCharts` (day-ahead market price, extended by an
+  ETS forecast beyond the published period), `FeedInTariffSMARD`, `FeedInTariffAkkudoktor`,
+  `FeedInTariffTibber` and `FeedInTariffDvhubOnline`.
+- Electricity fee framework (`elecfee`) with the providers `ElecFeeFixed` and `ElecFeeImport`:
+  fees per Wh and percentage surcharges (e.g. grid fees, VAT) on consumed energy, and deductions
+  from the feed-in tariff. It replaces the former `elecprice.charges_kwh` / `vat_rate` fields.
+- PV forecast providers giving operators more forecast sources to choose from in addition to
+  Akkudoktor, VRM and Import:
+  - `PVForecastPVLib` — forecast from a pvlib system model and the EOS weather forecast, with
+    module and inverter model databases (from pvlib and SAM) offered by new endpoints.
+  - `PVForecastPVNode` — native 15-minute forecasts from the pvnode.com API.
+  - `PVForecastForecastSolar` — forecasts from the free Forecast.Solar API.
+  - `PVForecastSolcast` — forecasts from the Solcast rooftop-site API.
+  - `PVForecastHomeAssistant` — reads a forecast from a Home Assistant entity attribute, as
+    provided by common Home Assistant PV forecast integrations.
+  - `PVForecastAdaptiveAkkudoktor` (opt-in) — learns per plane from measured PV power: daily
+    energy and shape calibration, weather-model weighting and corrections relative to
+    reference arrays, with the fitted parameters and errors in the status API.
+- Optional local, calibratable forecasting within `PVForecastAkkudoktor`; the remote
+  backend remains the default. It can model snow on the modules
+  (`pvforecast.akkudoktor.snow_enabled`), corrected by the measured PV production.
+- Measurement sample, energy, household-balance and battery-capacity APIs with data-quality
+  and coverage information. A capacity estimate does not overwrite configured capacity.
+
+#### Server and EOSdash
+
+- Optional `general.timezone_override`: an IANA timezone name used as `general.timezone`
+  instead of the lookup from latitude/longitude. Unset (default), the lookup is unchanged.
+- `GET /v1/health` reports `started_at`, the start time of the server process, so a client
+  notices a restart also in a container (where the pid is always 1).
+- EOSdash can be reached through an external reverse proxy (`server.eosdash_public_url`).
+- EOSdash **Plan** page: the energy management plan as a timeline per device, the plan table,
+  and a reworked solution chart (KPI row, totals, units menu, value axes for the displayed
+  columns); the page settings are kept in the configuration.
+- EOSdash **Setup** page: a setup assistant explains the basic settings step by step,
+  gives examples, reports what is still missing and shows the configuration cards of the
+  current step: location, horizons and energy management, PV system, weather, prices and fees,
+  load, devices, measurements, Home Assistant (what EOS reads and writes, with a template sensor
+  and an automation as example), save the configuration.
+- EOSdash **Profiles** page: lists the user and packaged battery and inverter profiles, edits
+  them as JSON (preview without saving, save, save as, delete, revert to the packaged profile)
+  and shows the limit maps as heat maps and the efficiency and derating curves.
+- A guide for running EOS on small devices (memory and CPU settings).
+
+### Changed / compatibility
+
+- Device collections are maps keyed by device ID. Old list-based configuration migrates,
+  but integrations using paths such as `devices.batteries.0` must use the actual device ID.
+- Battery and inverter settings migrate to the device profiles: `capacity_wh` becomes
+  `profile_adjustment.nominal_capacity_wh`, the battery power limits and the full charge interval
+  and threshold move into `profile_adjustment`, an inverter's `max_power_w` becomes
+  `profile_adjustment.nominal_power_w` and `max_ac_charge_power_w` moves into
+  `profile_adjustment`. The RC3 migration keeps charging and discharging efficiencies,
+  the inverter efficiency curve and the AC charge lock. Home Assistant configuration paths
+  follow the device IDs.
+- Incomplete forecasts for the control horizon and inconsistent battery links fail validation.
+  The planner uses an explicit state of charge from the request first, then the latest fresh
+  measurement. If both are unavailable, it assumes 0% for that battery or EV and logs a warning.
+  The default measurement age limit is five minutes, or 24 hours for migrated GENETIC0 systems.
+- Imported sale prices, including zero and negative prices, are preserved. Corrected
+  battery/inverter limits, losses and wear costs can change the chosen plan and its costs.
+- The electricity-fee framework replaces old `elecprice.charges_kwh` / `vat_rate` fields.
+  Those old fields are dropped during migration: configure and verify fees explicitly.
+- The configuration is saved to the configuration file automatically by default.
+- Quarter-hour clients must use the returned timestamps and interval, not assume 24 hourly
+  values. Runtime forecast energy is Wh per slot and prices are currency per Wh.
+- The optimization API uses English field names, e.g. `pv_battery` (`pv_akku`), `ev` (`eauto`),
+  `ev_charge_hours_float` (`eautocharge_hours_float`). The German names are still accepted on
+  input and returned as deprecated fields. The legacy endpoints `/strompreis`, `/gesamtlast` and
+  `/gesamtlast_simple` are deprecated.
+- Configuration source priority: command line, environment variables, dotenv, configuration
+  file, defaults. Runtime configuration changes take priority over environment and file values
+  for explicitly updated keys; command-line settings retain higher priority.
+- Time windows: date, weekday and month restrictions apply to the start of a window, so an
+  overnight window (e.g. Friday 22:00 to Saturday 06:00) belongs to the day it starts.
+- The Docker image is built in stages with uv; EOSdash binds to `0.0.0.0` in the image, so the
+  Home Assistant ingress reaches it.
+- Lower idle memory through lazy imports for PDF reports, price forecasts, PV models,
+  and timezone lookup.
+- Data management (predictions, measurements, database) runs asynchronously.
+- A gap longer than `measurement.emr_max_gap_seconds` (default 3 hours) between two readings of
+  a `*_emr_keys` meter has no energy value instead of being spread evenly over the gap: PV
+  calibration, the PV snow feedback and the load adjustment skip it, and `/v1/measurement/energy`
+  and `/v1/measurement/household` report it as missing. Set it to `null` for the former behaviour, e.g.
+  for a feeder that only sends a reading when the meter value changes.
+
+### Fixed
+
+- Failed optimization requests no longer return a previous successful result as if it
+  belonged to the failed run; successful results and plans are published together.
+- The optimization no longer fails after a server restart.
+- The device IDs in the solution follow the configuration.
+- Restored JSON measurements retain their timestamps and values.
+- Configuration updates made at runtime, e.g. by `PUT /v1/config`, are no longer discarded when the
+  same configuration key is set in the EOS configuration file or in the environment
+  ([#1303](https://github.com/Akkudoktor-EOS/EOS/issues/1303)).
+- Environment variables are applied to the configuration on server startup instead of taking effect
+  only after the first configuration change, and are no longer overridden by default server
+  settings.
+- Updating a read-only computed configuration field, e.g. `adapter.homeassistant.eos_solution_entity_ids`
+  via `PUT /v1/config/{path}`, now reports a read-only error instead of claiming the field does
+  not exist ([#913](https://github.com/Akkudoktor-EOS/EOS/issues/913)).
+- Configuration migration keeps map entries with `/` in their keys; prediction providers are
+  validated before the prediction exists.
+- Planning: the AC setpoint caps the total charge where the inverter does; EVs can finish
+  charging within the final slot; full SoC targets are accepted; energy below the minimum state
+  of charge is preserved. The battery's discharge power limit is applied in each slot.
+- Time windows and appliance scheduling honor DST boundaries. Tibber prices with mixed
+  UTC offsets around a DST change are read correctly. Naive date/time strings use local time.
+- Energy-Charts prices and feed-in tariffs honor the interval coverage and cadence of the source.
+- Price interpolation, Akkudoktor API requests and Forecast.Solar power resampling.
+- `PVForecastPVLib` applies the inverter AC limit (`inverter_paco`) and the system loss.
+- The adaptive PV model accepts stored ISO timestamps with and without fractional seconds in
+  the same history ([#1617](https://github.com/Akkudoktor-EOS/EOS/pull/1617)).
+- DVhub feed-in tariff update failures are reported instead of being silent.
+- A failed prediction update no longer crashes the server.
+- Database: records persist and reload, compaction runs, `delete_by_datetime(None, None)` wipes
+  all data, and NaN values are dropped when reading series.
+- The file cache (`cache_in_file`) keys stay the same across restarts, so the cache keeps hitting.
+- Cached provider requests (weather, PV forecast, electricity price, feed-in tariff) follow the
+  settings they are built from: after a change of e.g. the location, the PV planes, a token or the
+  past days of the local PV forecast, the next update requests new data instead of reusing the
+  response for the previous settings for up to an hour. Other settings changes don't cause
+  requests, and settings changes cause at most one extra request per provider and hour.
+- Home Assistant adapter: config entities with the state `0` or `off` are applied, unknown
+  configuration paths are reported instead of adding a device, legacy measurement keys are
+  resolved, and device states are stamped with the run time.
+- EOSdash: shows the Home Assistant add-on version, links the API docs with a reachable host,
+  renders predictions without provider-specific load statistics, keeps the scroll position after
+  actions and shows no horizontal scrollbar.
+- Dropping root privileges no longer fails on non-Unix systems.
+- The date-time keys of data frames and series in API responses and requests (e.g. the
+  `prediction` and `solution` of an optimization solution, the prediction and measurement series)
+  follow their `tz`, or UTC without one, instead of the timezone of the EOS host. A series takes
+  the timezone of its data. The keys name the same instants as before; only their UTC offsets
+  can differ ([#1592](https://github.com/Akkudoktor-EOS/EOS/issues/1592)).
+
+### Security
+
+- Unexpected errors no longer expose exception details in API problem responses.
+- A URL redirection from a remote source was removed (code scanning alert 6).
+
+### Development
+
+- Filename linter and coding guidelines for AI agents (`AGENTS.md`, `ai/skills/`), an AI
+  development sandbox, and agent self-review with a CI check for agent-assisted pull requests.
+- Browser tests of EOSdash in headless Chromium (`pytest --browser-test`).
+- Tests and documentation generators no longer touch the developer's configuration files.
+- Development setup with uv.
+
 ## 0.3.0 (2026-03-17)
 
 Akkudoktor-EOS can now be run as Home Assistant add-on and standalone.
@@ -203,7 +785,6 @@ In addition, bugs were fixed and new features were added:
   - API to list backups
   - API to revert to a specific backup
   - EOSdash Admin tab integration
-
 - Pendulum date types via `pydantic_extra_types.pendulum_dt`
 - `Time`, `TimeWindow`, `TimeWindowSequence`, and `to_time` helpers in `datetimeutil`
 - Extended `DataRecord` with configurable field-like semantics
@@ -214,7 +795,6 @@ In addition, bugs were fixed and new features were added:
   - Predictions tab
   - Cache management in Admin tab
   - About tab
-
 - Pydantic merge model tests
 - Developer profiling entry in Makefile
 - Changelog & docs updated for commitizen release flow
@@ -227,11 +807,9 @@ In addition, bugs were fixed and new features were added:
 
   - Performance improvements
   - Charge + start times now reflect realistic simulation
-
 - Appliance simulation:
 
   - Time windows may roll over to next day
-
 - Revised load prediction by splitting original `LoadAkkudoktor` into:
 
   - `LoadAkkudoktor`
@@ -246,7 +824,6 @@ In addition, bugs were fixed and new features were added:
   - Interval execution + locking + new endpoints
   - Properly loads required data
   - EV charge-rate migration for proper availability
-
 - Genetic common settings consistently available
 - Config markdown generation
 - Recognize environment variables on EOS server startup

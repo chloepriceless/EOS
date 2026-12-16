@@ -11,11 +11,10 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-import pvlib
 import requests
 from loguru import logger
 
-from akkudoktoreos.core.cache import cache_in_file
+from akkudoktoreos.prediction.predictionabc import cache_request
 from akkudoktoreos.prediction.weatherabc import WeatherDataRecord, WeatherProvider
 from akkudoktoreos.utils.datetimeutil import to_datetime, to_duration
 
@@ -79,7 +78,7 @@ class WeatherBrightSky(WeatherProvider):
         """Return the unique identifier for the BrightSky provider."""
         return "BrightSky"
 
-    @cache_in_file(with_ttl="1 hour")
+    @cache_request("general/latitude", "general/longitude", "general/timezone", "prediction/hours")
     def _request_forecast(self) -> dict:
         """Fetch weather forecast data from BrightSky API.
 
@@ -111,7 +110,7 @@ class WeatherBrightSky(WeatherProvider):
         self.update_datetime = to_datetime(in_timezone=self.config.general.timezone)
         return brightsky_data
 
-    def _description_to_series(self, description: str) -> pd.Series:
+    async def _description_to_series(self, description: str) -> pd.Series:
         """Retrieve a pandas Series corresponding to a weather data description.
 
         This method fetches the key associated with the provided description
@@ -132,10 +131,10 @@ class WeatherBrightSky(WeatherProvider):
             error_msg = f"No WeatherDataRecord key for '{description}'"
             logger.error(error_msg)
             raise ValueError(error_msg)
-        series = self.key_to_series(key)
+        series = await self.key_to_raw_series(key)
         return series
 
-    def _description_from_series(self, description: str, data: pd.Series) -> None:
+    async def _description_from_series(self, description: str, data: pd.Series) -> None:
         """Update a weather data with a pandas Series based on its description.
 
         This method fetches the key associated with the provided description
@@ -154,9 +153,9 @@ class WeatherBrightSky(WeatherProvider):
             error_msg = f"No WeatherDataRecord key for '{description}'"
             logger.error(error_msg)
             raise ValueError(error_msg)
-        self.key_from_series(key, data)
+        await self.key_from_series(key, data)
 
-    def _update_data(self, force_update: Optional[bool] = False) -> None:
+    async def _update_data(self, force_update: Optional[bool] = False) -> None:
         """Update forecast data in the WeatherDataRecord format.
 
         Retrieves data from BrightSky, maps each BrightSky field to the corresponding
@@ -166,8 +165,10 @@ class WeatherBrightSky(WeatherProvider):
 
         The final mapped and processed data is inserted into the sequence as `WeatherDataRecord`.
         """
+        import pvlib
+
         # Get BrightSky weather data for the given coordinates
-        brightsky_data = self._request_forecast(force_update=force_update)  # type: ignore
+        brightsky_data = await self._run_request(self._request_forecast, force_update=force_update)
 
         # Get key mapping from description
         brightsky_key_mapping: Dict[str, Tuple[Optional[str], Optional[Union[str, float]]]] = {}
@@ -197,31 +198,31 @@ class WeatherBrightSky(WeatherProvider):
                     else:
                         value = value * corr_factor
                 setattr(weather_record, key, value)
-            self.insert_by_datetime(weather_record)
+            await self.insert_by_datetime(weather_record)
 
         # Converting the cloud cover into Irradiance (GHI, DNI, DHI)
         description = "Total Clouds (% Sky Obscured)"
-        cloud_cover = self._description_to_series(description)
+        cloud_cover = await self._description_to_series(description)
         ghi, dni, dhi = self.estimate_irradiance_from_cloud_cover(
             self.config.general.latitude, self.config.general.longitude, cloud_cover
         )
 
         description = "Global Horizontal Irradiance (W/m2)"
         ghi = pd.Series(data=ghi, index=cloud_cover.index)
-        self._description_from_series(description, ghi)
+        await self._description_from_series(description, ghi)
 
         description = "Direct Normal Irradiance (W/m2)"
         dni = pd.Series(data=dni, index=cloud_cover.index)
-        self._description_from_series(description, dni)
+        await self._description_from_series(description, dni)
 
         description = "Diffuse Horizontal Irradiance (W/m2)"
         dhi = pd.Series(data=dhi, index=cloud_cover.index)
-        self._description_from_series(description, dhi)
+        await self._description_from_series(description, dhi)
 
         # Add Preciptable Water (PWAT) with a PVLib method.
         key = WeatherDataRecord.key_from_description("Temperature (°C)")
         assert key  # noqa: S101
-        temperature = self.key_to_array(
+        temperature = await self.key_to_array(
             key=key,
             start_datetime=self.ems_start_datetime,
             end_datetime=self.end_datetime,
@@ -234,7 +235,7 @@ class WeatherBrightSky(WeatherProvider):
             return
         key = WeatherDataRecord.key_from_description("Relative Humidity (%)")
         assert key  # noqa: S101
-        humidity = self.key_to_array(
+        humidity = await self.key_to_array(
             key=key,
             start_datetime=self.ems_start_datetime,
             end_datetime=self.end_datetime,
@@ -246,16 +247,19 @@ class WeatherBrightSky(WeatherProvider):
             logger.debug(debug_msg)
             return
         data = pvlib.atmosphere.gueymard94_pw(temperature, humidity)
+        end_datetime = self.end_datetime
+        if end_datetime is None:
+            raise ValueError("Prediction end datetime is not available")
         pwat = pd.Series(
             data=data,
             index=pd.DatetimeIndex(
                 pd.date_range(
                     start=self.ems_start_datetime,
-                    end=self.end_datetime,
+                    end=end_datetime,
                     freq="1h",
                     inclusive="left",
                 )
             ),
         )
         description = "Preciptable Water (cm)"
-        self._description_from_series(description, pwat)
+        await self._description_from_series(description, pwat)

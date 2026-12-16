@@ -13,14 +13,13 @@ Notes:
 """
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
-from bs4 import BeautifulSoup
 from loguru import logger
 
-from akkudoktoreos.core.cache import cache_in_file
+from akkudoktoreos.prediction.predictionabc import cache_request
 from akkudoktoreos.prediction.weatherabc import WeatherDataRecord, WeatherProvider
 from akkudoktoreos.utils.datetimeutil import to_datetime, to_duration, to_timezone
 
@@ -80,7 +79,7 @@ class WeatherClearOutside(WeatherProvider):
     def provider_id(cls) -> str:
         return "ClearOutside"
 
-    @cache_in_file(with_ttl="1 hour")
+    @cache_request("general/latitude", "general/longitude")
     def _request_forecast(self) -> requests.Response:
         """Requests weather forecast from ClearOutside.
 
@@ -97,7 +96,7 @@ class WeatherClearOutside(WeatherProvider):
         self.update_datetime = to_datetime(in_timezone=self.config.general.timezone)
         return response
 
-    def _update_data(self, force_update: Optional[bool] = None) -> None:
+    async def _update_data(self, force_update: Optional[bool] = None) -> None:
         """Scrape weather forecast data from ClearOutside's website.
 
         This method requests weather forecast data from ClearOutside based on latitude
@@ -119,8 +118,9 @@ class WeatherClearOutside(WeatherProvider):
             1. **Retrieve Web Content**: Uses a helper method to fetch or retrieve cached ClearOutside HTML content.
 
             2. **Extract Forecast Date and Timezone**:
-                - Parses the forecast's start and end dates and the UTC offset from the "Generated"
-                    header.
+                - Parses the forecast's start and end dates from the "Generated" header, validates
+                    the timezone header, and derives the location's timezone from the configured
+                    coordinates.
 
             3. **Extract Weather Data**:
                 - For each day in the 7-day forecast, the function finds detailed weather parameters
@@ -138,9 +138,11 @@ class WeatherClearOutside(WeatherProvider):
 
         """
         # Get ClearOutside web content - either from site or cached
-        response = self._request_forecast(force_update=force_update)  # type: ignore
+        response = await self._run_request(self._request_forecast, force_update=force_update)
 
-        # Scrape the data
+        # Scrape the data (bs4/lxml are only needed by this provider)
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(response.content, "html.parser")
 
         # Find generation data
@@ -160,21 +162,21 @@ class WeatherClearOutside(WeatherProvider):
             logger.error(error_msg)
             raise ValueError(error_msg)
 
-        # Extract timezone offset
+        # Validate timezone header and derive the location's IANA timezone from coordinates
         timezone_pattern = r"Timezone: UTC([+-]\d+)\.(\d+)"
         timezone_match = re.search(timezone_pattern, p_generated.get_text())
-        if timezone_match:
-            hours = int(timezone_match.group(1))
-            # Convert the decimal part to minutes (e.g., .50 -> 30 minutes)
-            minutes = int(timezone_match.group(2)) * 6  # Multiply by 6 to convert to minutes
-
-            # Create the timezone object using offset
-            utc_offset = float(hours) + float(minutes) / 60.0
-            forecast_timezone = to_timezone(utc_offset=utc_offset)
-        else:
+        if not timezone_match:
             error_msg = "Clearoutside schema change. Could not extract forecast timezone."
             logger.error(error_msg)
             raise ValueError(error_msg)
+
+        latitude = self.config.general.latitude
+        longitude = self.config.general.longitude
+        if latitude is None or longitude is None:
+            error_msg = "Latitude and longitude must be configured for ClearOutside forecast."
+            logger.error(error_msg)
+            raise ValueError(error_msg)
+        forecast_timezone = to_timezone(location=(latitude, longitude))
 
         forecast_start_datetime = to_datetime(
             forecast_start_date, in_timezone=forecast_timezone, to_maxtime=False
@@ -202,7 +204,7 @@ class WeatherClearOutside(WeatherProvider):
             raise ValueError(error_msg)
 
         # Delete all records that will be newly added
-        self.delete_by_datetime(start_datetime=forecast_start_datetime)
+        await self.delete_by_datetime(start_datetime=forecast_start_datetime)
 
         # Collect weather data, loop over all days
         for day, p_day in enumerate(p_days):
@@ -232,7 +234,7 @@ class WeatherClearOutside(WeatherProvider):
             p_detail_tables.pop(0)
 
             # Create clearout data
-            clearout_data = {}
+            clearout_data: dict[str, Any] = {}
             # Number of detail values. On last day may be less than 24.
             detail_values_count = None
             # Add data values
@@ -258,7 +260,7 @@ class WeatherClearOutside(WeatherProvider):
                     raise ValueError(error_msg)
 
                 # Scrape the detail values
-                detail_data = []
+                detail_data: list[float | str] = []
                 extra_detail_name = None
                 extra_detail_data = []
                 for p_detail_value in p_detail_values:
@@ -281,9 +283,10 @@ class WeatherClearOutside(WeatherProvider):
                         and hasattr(p_detail_value, "title")
                         and p_detail_value.title
                     ):
-                        value_str = p_detail_value.title.string
+                        value_str = p_detail_value.title.get_text()
                     else:
                         value_str = p_detail_value.get_text()
+                    value: float | str
                     try:
                         value = float(value_str)
                     except ValueError:
@@ -336,9 +339,9 @@ class WeatherClearOutside(WeatherProvider):
                     if key is None:
                         continue
                     if detail_name in clearout_data:
-                        value = clearout_data[detail_name][row_index]
+                        record_value = clearout_data[detail_name][row_index]
                         corr_factor = clearoutside_key_mapping[detail_name][1]
                         if corr_factor:
-                            value = value * corr_factor
-                        setattr(weather_record, key, value)
-                self.insert_by_datetime(weather_record)
+                            record_value = record_value * corr_factor
+                        setattr(weather_record, key, record_value)
+                await self.insert_by_datetime(weather_record)

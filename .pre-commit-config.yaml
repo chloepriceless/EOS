@@ -1,3 +1,4 @@
+default_stages: [pre-commit]
 # Exclude some file types from automatic code style
 exclude: \.(json|csv)$
 repos:
@@ -15,13 +16,13 @@ repos:
 
   # --- Import sorting ---
   - repo: https://github.com/PyCQA/isort
-    rev: 7.0.0
+    rev: 8.0.1
     hooks:
       - id: isort
 
   # --- Linting + Formatting via Ruff ---
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.15.7
+    rev: v0.16.3
     hooks:
       # Run the linter and fix simple isssues automatically
       - id: ruff
@@ -29,25 +30,34 @@ repos:
       # Run the formatter
       - id: ruff-format
 
+  - repo: local
+    hooks:
+    # Run EOS custom file name linter
+    - id: eos-filename-linter
+      name: EOS filename linter
+      entry: uv run --locked --exact --extra dev python scripts/lint_filenames.py
+      language: system
+      types: [python]
+      pass_filenames: true
+
   # --- Static type checking ---
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.19.1
+  - repo: local
     hooks:
       - id: mypy
-        additional_dependencies:
-          - types-requests==2.33.0.20260408
-          - pandas-stubs==3.0.0.260204
-          - tokenize-rt==6.2.0
-          - types-docutils==0.22.3.20260322
-          - types-PyYaml==6.0.12.20260408
+        name: mypy (locked development environment)
+        entry: uv run --locked --exact --extra dev python -m mypy --config-file pyproject.toml
+        language: unsupported
         pass_filenames: false
+        always_run: true
 
   # --- Markdown linter ---
   - repo: https://github.com/jackdewinter/pymarkdown
-    rev: v0.9.36
+    rev: v0.9.39
     hooks:
       - id: pymarkdown
         files: ^docs/
+        # docs/agents/ is seeded from the vendored engineering skills, not user documentation.
+        exclude: ^docs/agents/
         args:
           - --config=docs/pymarkdown.json
           - scan

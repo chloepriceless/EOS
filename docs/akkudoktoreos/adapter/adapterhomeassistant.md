@@ -114,10 +114,16 @@ dedicated entities.
 * **Entity attributes** provide additional parameters for the operation mode, such as:
 
   * `operation_mode_factor`
+  * `peak_shaving_threshold_w` (battery with `adapter_supports_peak_shaving` and a grid import
+    limit only)
   * Power or rate limits
   * Mode-specific control parameters
 
 > **Note:** Home Assistant automations or device integrations can react to these updates to execute control actions.
+
+After a failed run EOS writes no new instructions, and the adapter does not reset the entities. EOS
+does not report the failure to them either. Check `generated_at` of
+`GET /v1/energy-management/plan` before an automation relies on the instructions.
 
 ### 2.2 Solution entity IDs
 
@@ -148,6 +154,11 @@ by Home Assistant integrations, such as:
 
 These values are typically consumed by EOS **device simulations** during optimisation.
 
+The configuration key is the `/`-separated path of the setting. Devices are addressed by their
+`device_id`, e.g. `devices/batteries/battery1/profile_adjustment/nominal_capacity_wh`. Only
+existing settings are updated: a path that names no setting, e.g. a device that is not configured,
+is reported as an error in the EOS log. An entity that is unavailable or unknown leaves the configured value unchanged.
+
 ### 3.2 Device measurement entity IDs
 
 EOS retrieves **measurement values** that describe the *current state* of devices, such as:
@@ -177,11 +188,15 @@ When reading configuration values and measurements from entity states, the adapt
 applies the following heuristics to convert the Home Assistant state into a suitable
 EOS value:
 
-* **Boolean `True`**: `["y", "yes", "on", "true", "home", "open"]`
-* **Boolean `False`**: `["n", "no", "off", "false", "closed"]`
-* **`None`**: `["unavailable", "none"]`
+* **Boolean `True`**: `["y", "yes", "on", "true", "home", "open", "opening", "locked", "detected", "active"]`
+* **Boolean `False`**: `["n", "no", "off", "false", "closed", "closing", "unlocked", "not_home", "clear", "idle"]`
+* **`None`**: `["unavailable", "unknown", "none"]`
 * **`float`**: if the value can be converted to a floating-point number
 * **`str`**: if none of the above apply
+
+A measurement entity (device, load, grid export, grid import or PV production) that is
+`None` (unavailable, unknown or none) is skipped for this run without an error. Any non-numeric
+state, including the boolean ones, is reported as an error in the EOS log.
 
 ### Recommendation: value conversion in Home Assistant
 
@@ -203,12 +218,14 @@ template:
   - sensor:
       - name: "Battery1 SoC Factor"
         unique_id: "battery1_soc_factor"
-        state: >
-          {% set bat_charge_soc = states('sensor.battery1_soc_percent') | float(100) -%}
-          {{ bat_charge_soc / 100.0 }}
+        availability: "{{ states('sensor.battery1_soc_percent') | is_number and 0 <= (states('sensor.battery1_soc_percent') | float(-1)) <= 100 }}"
+        state: "{{ (states('sensor.battery1_soc_percent') | float / 100) | round(3) }}"
         state_class: measurement
 ```
 <!-- pyml enable line-length -->
+
+The template sensor becomes unavailable if the reading is missing or outside the 0% to 100% range.
+EOS skips the measurement and reports `battery_soc_missing` if it has no other valid SoC.
 
 ## 5. Further processing of EOS data in Home Assistant
 

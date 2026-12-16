@@ -1,4 +1,110 @@
 import html
+from dataclasses import dataclass
+from typing import Optional, cast
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import HTTPException, RequestValidationError
+from fastapi.responses import JSONResponse
+from loguru import logger
+
+
+@dataclass(slots=True)
+class EOSProblem(Exception):
+    """Application exception returned as RFC 7807 Problem Details."""
+
+    status: int
+    title: str
+    detail: str
+    type: str = "about:blank"
+    cause: Exception | None = None
+
+    def __str__(self) -> str:
+        return self.detail
+
+
+def _problem_response(
+    *,
+    request: Request,
+    status: int,
+    title: str,
+    detail: str,
+    type: str,
+    cause: Exception | None = None,
+) -> JSONResponse:
+    body = {
+        "type": type,
+        "title": title,
+        "status": status,
+        "detail": detail,
+        "instance": request.url.path,
+    }
+
+    if cause is not None:
+        logger.exception(cause)
+
+    return JSONResponse(
+        status_code=status,
+        media_type="application/problem+json",
+        content=body,
+    )
+
+
+async def eos_problem_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Starlette dispatches this handler by the registered exception class.
+    exc = cast(EOSProblem, exc)
+    return _problem_response(
+        request=request,
+        status=exc.status,
+        title=exc.title,
+        detail=exc.detail,
+        cause=exc.cause,
+        type=exc.type,
+    )
+
+
+async def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Starlette dispatches this handler by the registered exception class.
+    http_exc = cast(HTTPException, exc)
+    return _problem_response(
+        request=request,
+        status=http_exc.status_code,
+        title="HTTP Error",
+        detail=str(http_exc.detail),
+        cause=exc,
+        type="about:blank",
+    )
+
+
+async def unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    return _problem_response(
+        request=request,
+        status=500,
+        title="Internal Server Error",
+        detail="An unexpected error occurred.",
+        cause=exc,
+        type="/problems/internal-server-error",
+    )
+
+
+async def validation_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Starlette dispatches this handler by the registered exception class.
+    exc = cast(RequestValidationError, exc)
+    return _problem_response(
+        request=request,
+        status=422,
+        title="Validation Error",
+        detail="Request validation failed.",
+        cause=exc,
+        type="/problems/validation",
+    )
+
+
+def register_problem_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(EOSProblem, eos_problem_handler)
+    app.add_exception_handler(HTTPException, http_exception_handler)
+    app.add_exception_handler(Exception, unexpected_exception_handler)
+    app.add_exception_handler(RequestValidationError, validation_handler)
+
 
 ERROR_PAGE_TEMPLATE = """
 <!DOCTYPE html>
@@ -74,6 +180,7 @@ ERROR_PAGE_TEMPLATE = """
         <h2 class="error-title">ERROR_TITLE</h2>
         <p class="error-message">ERROR_MESSAGE</p>
         <div class="error-details">ERROR_DETAILS</div>
+        ERROR_LINK
         <a href="/docs" class="back-button">Back to Home</a>
     </div>
 </body>
@@ -82,11 +189,39 @@ ERROR_PAGE_TEMPLATE = """
 
 
 def create_error_page(
-    status_code: str, error_title: str, error_message: str, error_details: str
+    status_code: str,
+    error_title: str,
+    error_message: str,
+    error_details: str,
+    link_url: Optional[str] = None,
+    link_label: str = "Open link",
 ) -> str:
-    """Create an error page by replacing placeholders in the template."""
+    """Create an error page by replacing placeholders in the template.
+
+    The message and the details are escaped, so they are always shown as text. Markup in
+    them is not rendered. Use `link_url` to offer a link on the page.
+
+    Args:
+        status_code: The HTTP status code to display.
+        error_title: The title of the error.
+        error_message: The error message, shown as text.
+        error_details: The error details, shown as text.
+        link_url: Target of an extra link on the page. No link is added for `None`.
+        link_label: The label of the extra link.
+
+    Returns:
+        str: The error page as HTML.
+    """
+    link = ""
+    if link_url:
+        link = (
+            f'<a href="{html.escape(link_url, quote=True)}" class="back-button">'
+            f"{html.escape(link_label)}</a>"
+        )
+    # Insert the link first, so escaped text of the other placeholders is never replaced.
     return (
-        ERROR_PAGE_TEMPLATE.replace("STATUS_CODE", status_code)
+        ERROR_PAGE_TEMPLATE.replace("ERROR_LINK", link)
+        .replace("STATUS_CODE", status_code)
         .replace("ERROR_TITLE", error_title)
         .replace("ERROR_MESSAGE", html.escape(error_message))
         .replace("ERROR_DETAILS", html.escape(error_details))

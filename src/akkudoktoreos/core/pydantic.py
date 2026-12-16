@@ -18,15 +18,20 @@ import inspect
 import json
 import uuid
 import weakref
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import (
+    Annotated,
     Any,
     Callable,
     Dict,
     List,
     Optional,
+    Self,
     Type,
+    TypeVar,
     Union,
+    cast,
     get_args,
     get_origin,
 )
@@ -39,16 +44,19 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    GetPydanticSchema,
     PrivateAttr,
     RootModel,
     ValidationError,
     ValidationInfo,
     field_validator,
+    model_validator,
 )
 from pydantic.fields import ComputedFieldInfo, FieldInfo
 
 from akkudoktoreos.utils.datetimeutil import (
     DateTime,
+    Duration,
     to_datetime,
     to_duration,
     to_timezone,
@@ -59,12 +67,46 @@ from akkudoktoreos.utils.datetimeutil import (
 _model_private_state: "weakref.WeakKeyDictionary[Union[PydanticBaseModel, PydanticModelNestedValueMixin], Dict[str, Any]]" = weakref.WeakKeyDictionary()
 
 
+def deep_merge(source_data: Any, update_data: Any) -> Any:
+    """Merge two data structures recursively.
+
+    Values in update_data (including None) override source values.
+    Nested dictionaries are merged recursively.
+    Lists in update_data replace source lists entirely.
+
+    Args:
+        source_data (Any): Data to merge into.
+        update_data (Any): Data to merge from.
+
+    Returns:
+        Any: The merged data.
+    """
+    if isinstance(source_data, dict) and isinstance(update_data, dict):
+        merged = dict(source_data)
+        for key, update_value in update_data.items():
+            if key in merged:
+                merged[key] = deep_merge(merged[key], update_value)
+            else:
+                merged[key] = update_value
+        return merged
+
+    # If both are lists, replace source list with update list
+    if isinstance(source_data, list) and isinstance(update_data, list):
+        return update_data
+
+    # For other types or if update_data is None, override source_data
+    return update_data
+
+
 def merge_models(source: BaseModel, update_dict: dict[str, Any]) -> dict[str, Any]:
     """Merge a Pydantic model instance with an update dictionary.
 
     Values in update_dict (including None) override source values.
     Nested dictionaries are merged recursively.
     Lists in update_dict replace source lists entirely.
+
+    Computed fields are excluded from the source model because they represent
+    derived state rather than configuration input.
 
     Args:
         source (BaseModel): Pydantic model instance serving as the source.
@@ -73,25 +115,10 @@ def merge_models(source: BaseModel, update_dict: dict[str, Any]) -> dict[str, An
     Returns:
         dict[str, Any]: Merged dictionary representing combined model data.
     """
-
-    def deep_merge(source_data: Any, update_data: Any) -> Any:
-        if isinstance(source_data, dict) and isinstance(update_data, dict):
-            merged = dict(source_data)
-            for key, update_value in update_data.items():
-                if key in merged:
-                    merged[key] = deep_merge(merged[key], update_value)
-                else:
-                    merged[key] = update_value
-            return merged
-
-        # If both are lists, replace source list with update list
-        if isinstance(source_data, list) and isinstance(update_data, list):
-            return update_data
-
-        # For other types or if update_data is None, override source_data
-        return update_data
-
-    source_dict = source.model_dump(exclude_unset=True)
+    source_dict = source.model_dump(
+        exclude_unset=True,
+        exclude_computed_fields=True,
+    )
     merged_result = deep_merge(source_dict, deepcopy(update_dict))
     return merged_result
 
@@ -133,8 +160,8 @@ class PydanticModelNestedValueMixin:
         try:
             self._validate_path_structure(path)
             pass
-        except:
-            raise ValueError(f"Path '{path}' is invalid")
+        except Exception as e:
+            raise ValueError(f"Path '{path}' is invalid: {e}")
         path = path.strip("/")
         # Use private data workaround
         # Should be:
@@ -409,7 +436,7 @@ class PydanticModelNestedValueMixin:
                 # If this is the final key, set the value
                 if is_final_key:
                     try:
-                        model.validate_and_set(key, value)
+                        getattr(model, "validate_and_set")(key, value)
                     except Exception as e:
                         raise ValueError(f"Error updating model: {e}") from e
                     return
@@ -544,6 +571,11 @@ class PydanticModelNestedValueMixin:
             raise TypeError(f"Model '{model}' is not of class type.")
 
         if key not in model.model_fields:
+            if key in model.model_computed_fields:
+                raise TypeError(
+                    f"Field '{key}' of model '{model.__name__}' is a read-only computed "
+                    "field and cannot be updated."
+                )
             raise TypeError(f"Field '{key}' does not exist in model '{model.__name__}'.")
 
         field_annotation = model.model_fields[key].annotation
@@ -557,6 +589,8 @@ class PydanticModelNestedValueMixin:
 
         while queue:
             annotation = queue.pop(0)
+            if isinstance(annotation, TypeVar):
+                annotation = annotation.__bound__ or Any
             origin = get_origin(annotation)
             args = get_args(annotation)
 
@@ -673,7 +707,7 @@ class PydanticBaseModel(PydanticModelNestedValueMixin, BaseModel):
         """Resets the fields to their default values."""
         for field_name, field_info in self.__class__.model_fields.items():
             if field_info.default_factory is not None:  # Handle fields with default_factory
-                default_value = field_info.default_factory()
+                default_value = field_info.get_default(call_default_factory=True)
             else:
                 default_value = field_info.default
             try:
@@ -692,7 +726,7 @@ class PydanticBaseModel(PydanticModelNestedValueMixin, BaseModel):
         return super().model_dump(*args, **kwargs)
 
     def to_dict(self) -> dict:
-        """Convert this PredictionRecord instance to a dictionary representation.
+        """Convert this pydantic model instance to a dictionary representation.
 
         Returns:
             dict: A dictionary where the keys are the field names of the PydanticBaseModel,
@@ -701,7 +735,7 @@ class PydanticBaseModel(PydanticModelNestedValueMixin, BaseModel):
         return self.model_dump()
 
     @classmethod
-    def from_dict(cls: Type["PydanticBaseModel"], data: dict) -> "PydanticBaseModel":
+    def from_dict(cls, data: dict) -> Self:
         """Create a PydanticBaseModel instance from a dictionary.
 
         Args:
@@ -729,7 +763,7 @@ class PydanticBaseModel(PydanticModelNestedValueMixin, BaseModel):
         return self.model_dump_json()
 
     @classmethod
-    def from_json(cls: Type["PydanticBaseModel"], json_str: str) -> "PydanticBaseModel":
+    def from_json(cls, json_str: str) -> Self:
         """Create an instance of the PydanticBaseModel class or its subclass from a JSON string.
 
         Args:
@@ -920,6 +954,10 @@ class PydanticBaseModel(PydanticModelNestedValueMixin, BaseModel):
         return None
 
 
+DateTimeDataInput = dict[str, str | list[float | int | str | None]]
+DateTimeDataValues = dict[str, str | DateTime | Duration | list[float | int | str | None]]
+
+
 class PydanticDateTimeData(RootModel):
     """Pydantic model for time series data with consistent value lengths.
 
@@ -942,13 +980,16 @@ class PydanticDateTimeData(RootModel):
 
     """
 
-    root: Dict[str, Union[str, List[Union[float, int, str, None]]]]
+    # The wire format contains strings; validate_root normalizes the two
+    # indexing values to Pendulum objects. Keep the existing input schema.
+    root: Annotated[
+        DateTimeDataValues,
+        GetPydanticSchema(lambda source_type, handler: handler(DateTimeDataInput)),
+    ]
 
     @field_validator("root", mode="after")
     @classmethod
-    def validate_root(
-        cls, value: Dict[str, Union[str, List[Union[float, int, str, None]]]]
-    ) -> Dict[str, Union[str, List[Union[float, int, str, None]]]]:
+    def validate_root(cls, value: dict[str, Any]) -> DateTimeDataValues:
         # Validate that all keys are strings
         if not all(isinstance(k, str) for k in value.keys()):
             raise ValueError("All keys in the dictionary must be strings.")
@@ -965,13 +1006,15 @@ class PydanticDateTimeData(RootModel):
 
         # Validate special keys
         if "start_datetime" in value.keys():
-            value["start_datetime"] = to_datetime(value["start_datetime"])
+            value["start_datetime"] = to_datetime(
+                value["start_datetime"], in_timezone=naive_input_timezone.get()
+            )
         if "interval" in value.keys():
             value["interval"] = to_duration(value["interval"])
 
         return value
 
-    def to_dict(self) -> Dict[str, Union[str, List[Union[float, int, str, None]]]]:
+    def to_dict(self) -> DateTimeDataValues:
         """Convert the model to a plain dictionary.
 
         Returns:
@@ -990,6 +1033,77 @@ class PydanticDateTimeData(RootModel):
             PydanticDateTimeData instance
         """
         return cls(root=data)
+
+
+def _datetime_index_key(index: Any, tz: Optional[str]) -> str:
+    """Render a datetime index key of the datetime models.
+
+    The key names the same instant in every host timezone; its offset is the one of ``tz``, or
+    UTC without one, never the host's (#1592). A naive ``index`` is read as ``to_datetime``
+    reads it.
+
+    Args:
+        index: A datetime-like value.
+        tz: Timezone name of the model, or None.
+
+    Returns:
+        str: The ISO 8601 datetime string of ``index`` in ``tz``, in UTC without one.
+    """
+    return to_datetime(index, as_string=True, in_timezone=tz or "UTC")
+
+
+# Timezone of naive times in validated input, None for the one of the host. The REST interface sets
+# the one of the location for a request, see the endpoints that receive these models.
+naive_input_timezone: ContextVar[Optional[str]] = ContextVar("naive_input_timezone", default=None)
+
+
+def _input_datetime_index_key(index: Any, tz: Optional[str]) -> str:
+    """Render a datetime index key of validated input or of a row access in ``tz``.
+
+    A naive ``index`` is a local time in ``naive_input_timezone``, by default of the host,
+    whatever ``tz`` is. So the same input always is the same row.
+    """
+    return _datetime_index_key(to_datetime(index, in_timezone=naive_input_timezone.get()), tz)
+
+
+def _render_index_in_tz(data: Dict[str, Any], tz: Optional[str]) -> None:
+    """Render the keys of a datetime model's ``data`` in ``tz``, in place.
+
+    In place, as assigning ``data`` would validate the model again.
+
+    Args:
+        data: Mapping of datetime index keys to row or series values.
+        tz: Timezone name of the model, or None.
+    """
+    rendered = {_datetime_index_key(key, tz): value for key, value in data.items()}
+    data.clear()
+    data.update(rendered)
+
+
+def _pandas_timezone_name(sample: pd.Timestamp) -> str:
+    """Name the timezone of timezone-aware pandas data for ``tz`` of the datetime models.
+
+    `to_timezone` names the timezone, or the ``Etc/GMT`` zone of a fixed offset such as pandas'
+    ``UTC+02:00``. An offset without such a zone (e.g. +05:30) gets ``UTC``; the keys name the
+    same instants either way.
+
+    Args:
+        sample: A timezone-aware timestamp of the data.
+
+    Returns:
+        str: A timezone name accepted by ``tz``.
+    """
+    try:
+        return to_timezone(date_time=sample, as_string=True)
+    except ValueError:
+        return "UTC"
+
+
+def _index_timezone_name(index: pd.Index) -> Optional[str]:
+    """Name the timezone of a timezone-aware datetime index, None for any other index."""
+    if not isinstance(index, pd.DatetimeIndex) or index.tz is None or len(index) == 0:
+        return None
+    return _pandas_timezone_name(index[0])
 
 
 class PydanticDateTimeDataFrame(PydanticBaseModel):
@@ -1032,12 +1146,10 @@ class PydanticDateTimeDataFrame(PydanticBaseModel):
         if not all(set(row.keys()) == columns for row in v.values()):
             raise ValueError("All rows must have the same columns")
 
-        # Convert index datetime strings
+        # Convert index datetime strings; `render_index_in_tz` renders them in `tz` afterwards,
+        # as `tz` is validated after `data`.
         try:
-            d = {
-                to_datetime(dt, as_string=True, in_timezone=info.data.get("tz")): value
-                for dt, value in v.items()
-            }
+            d = {_input_datetime_index_key(dt, None): value for dt, value in v.items()}
             v = d
         except (ValueError, TypeError) as e:
             raise ValueError(f"Invalid datetime string in index: {e}")
@@ -1049,12 +1161,19 @@ class PydanticDateTimeDataFrame(PydanticBaseModel):
                 for column_name, column_value in value.items():
                     if column_name in datetime_cols and column_value is not None:
                         v[dt_str][column_name] = to_datetime(
-                            column_value, in_timezone=info.data.get("tz")
+                            column_value,
+                            in_timezone=info.data.get("tz") or naive_input_timezone.get(),
                         )
         except (ValueError, TypeError) as e:
             raise ValueError(f"Invalid datetime value in column: {e}")
 
         return v
+
+    @model_validator(mode="after")
+    def render_index_in_tz(self) -> "PydanticDateTimeDataFrame":
+        """Render the index keys in ``tz``, once all fields are validated."""
+        _render_index_in_tz(self.data, self.tz)
+        return self
 
     @field_validator("dtypes")
     @classmethod
@@ -1120,15 +1239,16 @@ class PydanticDateTimeDataFrame(PydanticBaseModel):
     def _detect_data_tz(cls, df: pd.DataFrame) -> Optional[str]:
         """Detect timezone of pandas data."""
         # Index first (strongest signal)
-        if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None:
-            return str(df.index.tz)
+        index_tz = _index_timezone_name(df.index)
+        if index_tz is not None:
+            return index_tz
 
         # Then datetime columns
         for col in df.columns:
             if is_datetime64_any_dtype(df[col]):
-                tz = getattr(df[col].dt, "tz", None)
-                if tz is not None:
-                    return str(tz)
+                values = df[col].dropna()
+                if getattr(df[col].dt, "tz", None) is not None and len(values) > 0:
+                    return _pandas_timezone_name(values.iloc[0])
 
         return None
 
@@ -1170,8 +1290,8 @@ class PydanticDateTimeDataFrame(PydanticBaseModel):
                 df[col] = df[col].dt.tz_convert(resolved_tz)
 
         return cls(
-            data=df.to_dict(orient="index"),
-            dtypes={col: str(dtype) for col, dtype in df.dtypes.items()},
+            data=cast(dict[str, dict[str, Any]], df.to_dict(orient="index")),
+            dtypes=cast(dict[str, str], {col: str(dtype) for col, dtype in df.dtypes.items()}),
             tz=resolved_tz,
             datetime_columns=datetime_columns,
         )
@@ -1187,7 +1307,7 @@ class PydanticDateTimeDataFrame(PydanticBaseModel):
         Returns:
             str: Normalized datetime string based on model timezone.
         """
-        return to_datetime(index, as_string=True, in_timezone=self.tz)
+        return _input_datetime_index_key(index, self.tz)
 
     def add_row(self, index: str | DateTime, row: Dict[str, Any]) -> None:
         """Add a new row to the dataset.
@@ -1322,8 +1442,11 @@ class PydanticDateTimeSeries(PydanticBaseModel):
 
     @field_validator("data", mode="after")
     @classmethod
-    def validate_datetime_index(cls, v: Dict[str, Any], info: ValidationInfo) -> Dict[str, Any]:
+    def validate_datetime_index(cls, v: Dict[str, Any]) -> Dict[str, Any]:
         """Validate that all keys can be parsed as datetime strings.
+
+        The keys are rendered in UTC here; `render_index_in_tz` renders them in ``tz``
+        afterwards, as ``tz`` is validated after ``data``.
 
         Args:
             v: Dictionary with datetime string keys and series values.
@@ -1334,18 +1457,8 @@ class PydanticDateTimeSeries(PydanticBaseModel):
         Raises:
             ValueError: If any key cannot be parsed as a datetime.
         """
-        tz = info.data.get("tz")
-        if tz is not None:
-            try:
-                ZoneInfo(tz)
-            except KeyError:
-                tz = None
         try:
-            # Attempt to parse each key as datetime
-            d = dict()
-            for dt_str, value in v.items():
-                d[to_datetime(dt_str, as_string=True, in_timezone=tz)] = value
-            return d
+            return {_input_datetime_index_key(dt_str, None): value for dt_str, value in v.items()}
         except (ValueError, TypeError) as e:
             raise ValueError(f"Invalid datetime string in index: {e}")
 
@@ -1358,6 +1471,12 @@ class PydanticDateTimeSeries(PydanticBaseModel):
             except KeyError:
                 raise ValueError(f"Invalid timezone: {v}")
         return v
+
+    @model_validator(mode="after")
+    def render_index_in_tz(self) -> "PydanticDateTimeSeries":
+        """Render the index keys in ``tz``, once all fields are validated."""
+        _render_index_in_tz(self.data, self.tz)
+        return self
 
     def to_series(self) -> pd.Series:
         """Convert the validated model data to a pandas Series.
@@ -1376,6 +1495,8 @@ class PydanticDateTimeSeries(PydanticBaseModel):
 
         Args:
             series: The pandas Series with datetime index to convert.
+            tz: Timezone to render the index in. Defaults to the timezone of a timezone-aware
+                index, else (naive index) the host-local timezone.
 
         Returns:
             A new instance containing the Series data.
@@ -1391,14 +1512,14 @@ class PydanticDateTimeSeries(PydanticBaseModel):
             model = PydanticDateTimeSeries.from_series(s)
 
         """
-        index = pd.Index([to_datetime(dt, as_string=True, in_timezone=tz) for dt in series.index])
+        if tz is None and len(series.index) > 0:
+            tz = _index_timezone_name(series.index) or to_timezone(as_string=True)
+
+        index = pd.Index([_datetime_index_key(dt, tz) for dt in series.index])
         series.index = index
 
-        if len(index) > 0:
-            tz = to_datetime(series.index[0]).timezone.name
-
         return cls(
-            data=series.to_dict(),
+            data=cast(dict[str, Any], series.to_dict()),
             dtype=str(series.dtype),
             tz=tz,
         )

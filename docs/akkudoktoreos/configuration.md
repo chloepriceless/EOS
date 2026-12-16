@@ -31,6 +31,11 @@ changes.
 Use endpoint `PUT /v1/config/file` to save the current configuration to the
 `EOS configuration file`.
 
+The `EOS configuration file` keeps its own content and receives the configuration changed at
+runtime. Values that only come from command line arguments or environment variables, e.g. tokens
+passed to a container, are not saved to it; for those keys the file keeps its own value. A
+configuration migration does not add them either.
+
 ### Load Configuration File
 
 Use endpoint `POST /v1/config/reset` to reset the configuration to the values in the
@@ -40,10 +45,25 @@ Use endpoint `POST /v1/config/reset` to reset the configuration to the values in
 
 The configuration sources and their priorities are as follows:
 
-1. `Settings`: Provided during runtime by the REST interface
-2. `Environment Variables`: Defined at startup of the REST server and during runtime
-3. `EOS Configuration File`: Read at startup of the REST server and on request
-4. `Default Values`
+1. `Command Line Arguments`: Provided at startup of the REST server
+2. `Settings`: Provided during runtime by the REST interface
+3. `Environment Variables`: Defined at startup of the REST server and during runtime
+4. `EOS Configuration File`: Read at startup of the REST server and on request
+5. `Default Values`
+
+Runtime settings are kept until they are reset by `POST /v1/config/reset`. All other sources are
+re-evaluated on every configuration change, which keeps environment variable changes effective for
+all configuration keys that were not set during runtime.
+
+Setting a whole group, e.g. `PUT /v1/config/devices/home_appliances`, replaces it. Members that the
+new value does not contain, e.g. devices, stay removed until the reset, even if the configuration
+file or an environment variable still defines them. Once the configuration is saved, they are no
+longer in the file either. EOS refuses to remove a thermal zone, presence
+zone or measurement channel that a heat source, thermal zone or presence forecast needs.
+
+The former `max_grid_import_power_w` of an inverter limits the whole grid connection. If the
+inverter is replaced or removed, the limit stays as `devices.grid_connection.import_limit_w` until
+another limit is set there. Clearing it does not lift the former limit.
 
 ### Runtime Config Updates
 
@@ -91,7 +111,19 @@ EOS searches for the configuration file in the following order:
 The first configuration file available in these directories is loaded. If no configuration file is
 found, a default configuration file is created, and the default settings are written to it. The
 location of the created configuration file follows the same order in which EOS searches for
-configuration files, and it depends on whether the relevant environment variables are set.
+configuration files, and it depends on whether the relevant environment variables are set. If
+`EOS_CONFIG_DIR` is an absolute path to a directory that does not exist, EOS creates it.
+
+A configuration file of an older EOS version is migrated to the current version. The old file is
+kept as a backup next to it (`EOS.config.<timestamp>`). If the migration fails, the file is left
+as it is.
+
+If the configuration file cannot be loaded, e.g. because of a JSON syntax error or a failed
+migration, EOS logs an error and runs with the default configuration. It then does not save the
+configuration automatically, so the defaults never replace the file. Fix the file and reload it
+with `POST /v1/config/reset` or a restart of EOS. `PUT /v1/config/file` saves the current
+configuration anyway; it keeps a copy of the file that could not be loaded as
+`EOS.config.unreadable.<timestamp>`.
 
 Use the following endpoints to interact with the configuration file:
 

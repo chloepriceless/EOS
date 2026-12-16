@@ -1,11 +1,10 @@
-from typing import Optional
 
 import pytest
 
 from akkudoktoreos.core.emplan import (
-    BaseInstruction,
     CommodityQuantity,
     DDBCInstruction,
+    EnergyManagementInstruction,
     EnergyManagementPlan,
     FRBCInstruction,
     OMBCInstruction,
@@ -30,6 +29,7 @@ class TestEnergyManagementPlan:
     # Helpers (only used inside the class)
     # ----------------------------------------------------------------------
     def _make_instr(self, resource_id, execution_time, duration=None):
+        instr: OMBCInstruction | PEBCInstruction
         if duration is None:
             instr = OMBCInstruction(
                 id=resource_id,
@@ -169,7 +169,7 @@ class TestEnergyManagementPlan:
             generated_at=fixed_now,
             instructions=[]
         )
-        instrs = [
+        instrs: list[EnergyManagementInstruction] = [
             DDBCInstruction(
                 id="actuatorA@123",
                 execution_time=fixed_now,
@@ -363,3 +363,38 @@ class TestEnergyManagementPlan:
 
         active_after = plan.get_active_instructions(exec_future)
         assert {i.resource_id for i in active_after} == {"dev-1"}
+
+
+class TestEnergyManagementPlanDST:
+    def test_repeated_hour_keeps_instruction_order_and_dispatch(self):
+        first = to_datetime("2026-10-25T02:45:00+02:00").in_timezone("Europe/Berlin")
+        second = to_datetime("2026-10-25T02:15:00+01:00").in_timezone("Europe/Berlin")
+        plan = EnergyManagementPlan(id="fold", generated_at=first, instructions=[])
+        later = FRBCInstruction(
+            resource_id="battery1",
+            actuator_id="battery1",
+            execution_time=second,
+            operation_mode_id="IDLE",
+            operation_mode_factor=1.0,
+        )
+        earlier = FRBCInstruction(
+            resource_id="battery1",
+            actuator_id="battery1",
+            execution_time=first,
+            operation_mode_id="GRID_SUPPORT_IMPORT",
+            operation_mode_factor=0.5,
+        )
+        plan.add_instruction(later)
+        plan.add_instruction(earlier)
+        assert [item.execution_time.timestamp() for item in plan.instructions] == [
+            first.timestamp(),
+            second.timestamp(),
+        ]
+        assert plan.valid_from is not None
+        assert plan.valid_from.timestamp() == first.timestamp()
+        assert plan.valid_until is None
+        between = to_datetime("2026-10-25T02:00:00+01:00").in_timezone("Europe/Berlin")
+        assert plan.get_active_instructions(between) == [earlier]
+        assert plan.get_next_instruction(between) == later
+        assert plan.get_active_instructions(second) == [later]
+        assert plan.get_next_instruction(second) is None

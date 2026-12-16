@@ -5,6 +5,7 @@ both in memory (using an LRU cache) and in temporary files. It also includes
 mechanisms for managing cache file expiration and retrieval.
 """
 
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -13,6 +14,7 @@ import os
 import pickle
 import tempfile
 import threading
+import types
 from pathlib import Path
 from typing import (
     IO,
@@ -25,6 +27,7 @@ from typing import (
     Optional,
     ParamSpec,
     TypeVar,
+    cast,
 )
 
 import cachebox
@@ -46,11 +49,95 @@ from akkudoktoreos.utils.datetimeutil import (
 # ---------------------------------
 
 # Define a type variable for methods and functions
-TCallable = TypeVar("TCallable", bound=Callable[..., Any])
+Param = ParamSpec("Param")
+RetType = TypeVar("RetType")
+
+
+def _get_func_code_hash(func: Callable[..., Any]) -> str:
+    """Return a hash that identifies a function's behaviour for the file cache.
+
+    Covers what decides the result besides the call arguments: the function's
+    qualified name, its compiled code (bytecode, referenced names and
+    constants, including nested functions), its default values and the values
+    it captures from an enclosing function. Wrappers made with
+    ``functools.wraps`` are unwrapped first.
+
+    The hash is the same in every process as long as the code is unchanged, so
+    the file cache keeps hitting across restarts. It changes when the Python
+    minor version changes the bytecode, which invalidates cache entries once.
+    Values whose ``repr()`` contains a memory address (e.g. an object without a
+    custom ``__repr__`` used as a default) make the hash process specific.
+
+    Args:
+        func: The decorated function.
+
+    Returns:
+        The hexadecimal MD5 digest.
+    """
+    func = inspect.unwrap(func)
+    digest = hashlib.md5(usedforsecurity=False)
+    digest.update(f"{func.__module__}.{func.__qualname__}".encode("utf-8"))
+    _update_value_digest(digest, func.__defaults__)
+    _update_value_digest(digest, func.__kwdefaults__)
+    for cell in func.__closure__ or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:
+            # Cell of a variable that is not assigned yet.
+            value = "<empty cell>"
+        _update_value_digest(digest, value)
+    _update_code_digest(digest, func.__code__)
+    return digest.hexdigest()
+
+
+def _update_code_digest(digest: Any, code: types.CodeType) -> None:
+    """Feed a code object into ``digest`` without process-specific parts.
+
+    Args:
+        digest: A ``hashlib`` hash object.
+        code: The code object.
+    """
+    digest.update(code.co_code)
+    # Names of called functions, attributes and globals; co_code only indexes them.
+    digest.update(repr(code.co_names).encode("utf-8"))
+    for const in code.co_consts:
+        _update_value_digest(digest, const)
+
+
+def _update_value_digest(digest: Any, value: Any) -> None:
+    """Feed a constant, default or captured value into ``digest`` reproducibly.
+
+    Args:
+        digest: A ``hashlib`` hash object.
+        value: The value.
+    """
+    if isinstance(value, types.CodeType):
+        # repr() of a code object contains its memory address.
+        _update_code_digest(digest, value)
+    elif isinstance(value, types.FunctionType):
+        # E.g. a function captured from the enclosing scope; its repr() has an address.
+        digest.update(f"{value.__module__}.{value.__qualname__}".encode("utf-8"))
+        _update_code_digest(digest, value.__code__)
+    elif isinstance(value, (frozenset, set)):
+        # Iteration order of a set of str depends on the hash seed.
+        digest.update(repr(sorted(map(repr, value))).encode("utf-8"))
+    elif isinstance(value, tuple):
+        digest.update(b"(")
+        for item in value:
+            _update_value_digest(digest, item)
+        digest.update(b")")
+    elif isinstance(value, dict):
+        digest.update(b"{")
+        for key in sorted(value, key=repr):
+            digest.update(repr(key).encode("utf-8"))
+            _update_value_digest(digest, value[key])
+        digest.update(b"}")
+    else:
+        digest.update(repr(value).encode("utf-8"))
 
 
 def cache_energy_management_store_callback(event: int, key: Any, value: Any) -> None:
-    """Calback function for CacheEnergyManagementStore."""
+    """Callback function for CacheEnergyManagementStore."""
     CacheEnergyManagementStore.last_event = event
     CacheEnergyManagementStore.last_key = key
     CacheEnergyManagementStore.last_value = value
@@ -82,6 +169,9 @@ class CacheEnergyManagementStore(SingletonMixin):
     last_value: ClassVar[Any] = None
     hit_count: ClassVar[int] = 0
     miss_count: ClassVar[int] = 0
+    # Counts clear() calls. Callers that keep their own per-run cache compare
+    # it to drop their entries together with this store.
+    generation: ClassVar[int] = 0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         """Initializes the `CacheEnergyManagementStore` instance with default parameters.
@@ -186,6 +276,7 @@ class CacheEnergyManagementStore(SingletonMixin):
         """
         if hasattr(self.cache, "clear") and callable(getattr(self.cache, "clear")):
             CacheEnergyManagementStore.cache.clear()
+            CacheEnergyManagementStore.generation += 1
             CacheEnergyManagementStore.last_event = None
             CacheEnergyManagementStore.last_key = None
             CacheEnergyManagementStore.last_value = None
@@ -195,7 +286,9 @@ class CacheEnergyManagementStore(SingletonMixin):
             raise AttributeError(f"'{self.cache.__class__.__name__}' object has no method 'clear'")
 
 
-def cache_energy_management(callable: TCallable) -> TCallable:
+def cache_energy_management(
+    func: Callable[Param, RetType],
+) -> Callable[Param, RetType]:
     """Decorator for in memory caching the result of a callable.
 
     This decorator caches the method or function's result in `CacheEnergyManagementStore`,
@@ -203,7 +296,7 @@ def cache_energy_management(callable: TCallable) -> TCallable:
     next energy management start.
 
     Args:
-        callable (Callable): The function or method to be decorated.
+        func (Callable): The function or method to be decorated.
 
     Returns:
         Callable: The wrapped function with caching functionality.
@@ -218,23 +311,24 @@ def cache_energy_management(callable: TCallable) -> TCallable:
 
     """
 
-    @cachebox.cached(
-        cache=CacheEnergyManagementStore().cache, callback=cache_energy_management_store_callback
-    )
-    @functools.wraps(callable)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        result = callable(*args, **kwargs)
-        return result
+    @functools.wraps(func)
+    def wrapper(*args: Param.args, **kwargs: Param.kwargs) -> RetType:
+        return func(*args, **kwargs)
 
-    return wrapper
+    cached_wrapper = cachebox.cached(
+        cache=CacheEnergyManagementStore().cache,
+        # This store is shared by all decorated callables, including methods
+        # on the same instance. Arguments alone cannot identify their results.
+        key_maker=lambda *args, **kwargs: cachebox.make_key(func, *args, **kwargs),
+        callback=cache_energy_management_store_callback,
+    )(wrapper)
+
+    return cast(Callable[Param, RetType], cached_wrapper)
 
 
 # ---------------------------------
 # Cache File Management
 # ---------------------------------
-
-Param = ParamSpec("Param")
-RetType = TypeVar("RetType")
 
 
 def cache_clear(clear_all: Optional[bool] = None) -> None:
@@ -485,7 +579,7 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
         """Creates a new file-like tempfile object associated with the given key.
 
         If a cache file with the given key and valid timedate already exists, the existing file is
-        returned. Otherwise, a new tempfile object is created and stored in the key-value store.
+        returned, valid for the given time from now on. Otherwise, a new tempfile object is created and stored in the key-value store.
 
         Args:
             key (str): The key to store the cache file under.
@@ -521,6 +615,9 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
             if (cache_item := self._store.get(cache_file_key)) is not None:
                 # File already available
                 cache_file_obj = cache_item.cache_file
+                # The caller writes new data, so the time to live starts again.
+                cache_item.until_datetime = until_datetime_dt
+                cache_item.ttl_duration = ttl_duration
             else:
                 # Create cache file
                 store_file = self._store_file()
@@ -700,12 +797,18 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
                 # Get the file path from the cache file object
                 file_path = search_item.cache_file.name
                 del self._store[cache_file_key]
-                if file_path and os.path.exists(file_path):
-                    try:
+                try:
+                    # Windows cannot unlink a file while the store still holds it open.
+                    search_item.cache_file.close()
+                except OSError as e:
+                    # A failed flush still releases the handle; remove the file anyway.
+                    logger.error(f"Error closing cache file {file_path}: {e}")
+                try:
+                    if file_path and os.path.exists(file_path):
                         os.remove(file_path)
                         logger.debug(f"Deleted cache file: {file_path}")
-                    except OSError as e:
-                        logger.error(f"Error deleting cache file {file_path}: {e}")
+                except OSError as e:
+                    logger.error(f"Error deleting cache file {file_path}: {e}")
 
     def clear(
         self,
@@ -723,6 +826,11 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
         Raises:
             OSError: If there's an error during file deletion.
         """
+        if clear_all:
+            # Without entries there is nothing to hold (see `key_context_hold`).
+            # Suppressed: clear_all also runs on __del__, possibly at interpreter exit.
+            with contextlib.suppress(Exception), _key_context_lock:
+                _key_context_states.clear()
         # Some weired logic to prevent calling to_datetime on clear_all.
         # Clear_all may be set on __del__. At this time some info for to_datetime will
         # not be available anymore.
@@ -742,6 +850,9 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
                 if clear_all:
                     clear_file = True
                 else:
+                    # Initialized above when clear_all is false; should never raise.
+                    if before_datetime is None:
+                        raise AssertionError("Cache expiry threshold is not initialized")
                     clear_file = compare_datetimes(cache_item.until_datetime, before_datetime).lt
 
                 if clear_file:
@@ -758,13 +869,18 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
                         )
                         continue
 
-                    if not os.path.exists(file_path):
-                        # Already deleted
-                        logger.warning(f"The cache file '{file_path}' was already deleted.")
-                        continue
-
                     # Finally remove the file
                     try:
+                        # Close first, including files that disappear on close.
+                        cache_item.cache_file.close()
+                    except OSError as e:
+                        # A failed flush still releases the handle; remove the file anyway.
+                        logger.error(f"Error closing cache file {file_path}: {e}")
+                    try:
+                        if not os.path.exists(file_path):
+                            # Already deleted
+                            logger.debug(f"The cache file '{file_path}' was already deleted.")
+                            continue
                         os.remove(file_path)
                         logger.debug(f"Deleted cache file: {file_path}")
                     except OSError as e:
@@ -782,9 +898,11 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
         with self._store_lock:
             store_current = {}
             for key, record in self._store.items():
-                ttl_duration = record.ttl_duration
-                if ttl_duration:
-                    ttl_duration = ttl_duration.total_seconds()
+                ttl_duration = (
+                    record.ttl_duration.total_seconds()
+                    if record.ttl_duration
+                    else record.ttl_duration
+                )
                 store_current[key] = {
                     # Convert file-like objects to file paths for serialization
                     "cache_file": self._get_file_path(record.cache_file),
@@ -865,6 +983,17 @@ class CacheFileStore(ConfigMixin, SingletonMixin):
             return store_loaded
 
 
+# `cache_in_file(key_context_hold=...)` state per argument key:
+# (context hash in use, when it was switched to, last held context hash).
+_key_context_states: dict[str, tuple[str, Optional[DateTime], Optional[str]]] = {}
+_key_context_lock = threading.Lock()
+
+
+def _hold_now() -> DateTime:
+    """Current time for `cache_in_file(key_context_hold=...)`; tests replace it."""
+    return to_datetime()
+
+
 def cache_in_file(
     ignore_params: List[str] = [],
     force_update: Optional[bool] = None,
@@ -874,6 +1003,8 @@ def cache_in_file(
     mode: Literal["w", "w+", "wb", "wb+", "r", "r+", "rb", "rb+"] = "wb+",
     delete: bool = False,
     suffix: Optional[str] = None,
+    key_context: Optional[Callable[..., Any]] = None,
+    key_context_hold: Optional[Any] = None,
 ) -> Callable[[Callable[Param, RetType]], Callable[Param, RetType]]:
     """Cache the output of a function into a temporary file.
 
@@ -885,8 +1016,6 @@ def cache_in_file(
     The cache file is created using `CacheFileStore` and stored with the generated key. If a valid
     cache file exists, it is returned instead of recomputing the result. The cache expiration is
     controlled by the `until_date`, `until_datetime`, `with_ttl`, or `force_update` arguments.
-    If these arguments are present in the function call, their values override those specified in
-    the decorator.
 
     By default, cache files are pickled to save storage space unless a `suffix` is provided. The
     `mode` parameter allows specifying file modes for reading and writing, and the `delete`
@@ -915,6 +1044,19 @@ def cache_in_file(
         suffix (Optional[str], optional):
             A file suffix (e.g., ".txt" or ".json") for the cache file. Defaults to None. If not
             provided, files are pickled by default.
+        key_context (Optional[Callable[..., Any]], optional):
+            Called with the arguments of each call; a hash of the ``repr()`` of its result is
+            part of the cache key. Use it when the result depends on state the arguments do
+            not carry, e.g. a method that builds its request from the configuration of
+            ``self``. Defaults to None.
+        key_context_hold (Union[timedelta, str, int, float, None], optional):
+            Limits how often a change of the `key_context` leads to a new call. After the
+            context of a call changed, a later change within this duration keeps using the
+            still valid cache entry of the current context instead of calling the function.
+            The first change, and any change once the duration passed, applies at once.
+            A forced update applies the change at once. Without a valid entry to keep, the
+            function is called for the new context. Defaults to None (every change applies
+            at once).
 
     Returns:
         Callable[[Callable[Param, RetType]], Callable[Param, RetType]]:
@@ -932,76 +1074,137 @@ def cache_in_file(
             result = expensive_computation(until_date=date.today())
 
     Notes:
-        - The cache key is based on the function arguments after excluding those in `ignore_params`.
-        - If conflicting expiration parameters are provided (`until_date`, `until_datetime`,
-          `with_ttl`), the one in the function call takes precedence.
+        - The cache key is based on the function arguments after excluding those in
+          `ignore_params`, on a hash of the function's code, defaults and captured
+          values (see `_get_func_code_hash`), and on the `key_context`, if given.
+        - With `key_context_hold`, a cached result is only ever stored under the context it
+          was computed for; holding only reuses an existing entry.
+        - The control parameters (`force_update`, `until_date`, `until_datetime`,
+          `with_ttl`) are consumed by the wrapper and are not forwarded to the wrapped
+          function.
+        - Control parameters given at call time apply to that call only. Expiration
+          parameters given at call time replace those of the decorator.
+        - If several expiration parameters are given, `until_datetime` takes
+          precedence over `with_ttl`, which takes precedence over `until_date`.
     """
 
     def decorator(func: Callable[Param, RetType]) -> Callable[Param, RetType]:
-        nonlocal \
-            ignore_params, \
-            force_update, \
-            until_date, \
-            until_datetime, \
-            with_ttl, \
-            mode, \
-            delete, \
-            suffix
-        func_source_code = inspect.getsource(func)
+        func_code_hash = _get_func_code_hash(func)
+        # Follows functools.wraps wrappers to the signature of the wrapped function.
+        func_signature = inspect.signature(func)
+        hold = None if key_context_hold is None else to_duration(key_context_hold)
+
+        def held_context(base_key: str, context_hash: str, call_force_update: bool) -> str:
+            """Return the context hash to try for this call, see `key_context_hold`.
+
+            The context in use is kept while its hold lasts; the caller falls back to
+            `switch_context` if it has no valid cache entry.
+            """
+            with _key_context_lock:
+                state = _key_context_states.get(base_key)
+                if state is None:
+                    if len(_key_context_states) >= 256:
+                        _key_context_states.clear()
+                    _key_context_states[base_key] = (context_hash, None, None)
+                    return context_hash
+                active, switched_at, held = state
+                if context_hash == active:
+                    if held is not None:
+                        _key_context_states[base_key] = (active, switched_at, None)
+                    return active
+                if (
+                    not call_force_update
+                    and hold is not None
+                    and switched_at is not None
+                    and _hold_now() < switched_at + hold
+                ):
+                    return active
+                _key_context_states[base_key] = (context_hash, _hold_now(), None)
+                return context_hash
+
+        def switch_context(base_key: str, context_hash: str) -> None:
+            """Use `context_hash` from now on; its hold starts now."""
+            with _key_context_lock:
+                _key_context_states[base_key] = (context_hash, _hold_now(), None)
+
+        def report_held(base_key: str, context_hash: str) -> None:
+            """Log once per change that a changed context waits for the hold to end."""
+            with _key_context_lock:
+                state = _key_context_states.get(base_key)
+                if state is None or state[2] == context_hash or state[1] is None:
+                    return
+                _key_context_states[base_key] = (state[0], state[1], context_hash)
+                until = state[1] + hold  # type: ignore[operator]
+            logger.info(
+                "{}: changed settings apply from {} on; the cached result of the previous "
+                "settings is used until then.",
+                func.__qualname__,
+                to_datetime(until, as_string=True),
+            )
 
         def wrapper(*args: Param.args, **kwargs: Param.kwargs) -> RetType:
-            nonlocal \
-                ignore_params, \
-                force_update, \
-                until_date, \
-                until_datetime, \
-                with_ttl, \
-                mode, \
-                delete, \
-                suffix
-            # Convert args to a dictionary based on the function's signature
-            args_names = func.__code__.co_varnames[: func.__code__.co_argcount]
-            args_dict = dict(zip(args_names, args))
+            # Control parameters given at call time apply to this call only.
+            call_force_update = kwargs.pop("force_update", force_update)
+            # In order of precedence: until_datetime > with_ttl > until_date.
+            call_expiry = [
+                (param, kwargs.pop(param))
+                for param in ("until_datetime", "with_ttl", "until_date")
+                if param in kwargs
+            ]
+            if call_expiry:
+                # The call's expiry replaces the decorator's; the first given one wins.
+                expiry: dict[str, Any] = {
+                    "until_datetime": None,
+                    "with_ttl": None,
+                    "until_date": None,
+                }
+                param, value = call_expiry[0]
+                expiry[param] = value
+            else:
+                expiry = {
+                    "until_datetime": until_datetime,
+                    "with_ttl": with_ttl,
+                    "until_date": until_date,
+                }
 
-            # Search for caching parameters of function and remove
-            for param in ["force_update", "until_datetime", "with_ttl", "until_date"]:
-                if param in kwargs:
-                    if param == "force_update":
-                        force_update = kwargs[param]  # type: ignore[assignment]
-                        kwargs.pop("force_update")
-                    if param == "until_datetime":
-                        until_datetime = kwargs[param]
-                        until_date = None
-                        with_ttl = None
-                    elif param == "with_ttl":
-                        until_datetime = None
-                        until_date = None
-                        with_ttl = kwargs[param]
-                    elif param == "until_date":
-                        until_datetime = None
-                        until_date = kwargs[param]
-                        with_ttl = None
-                    kwargs.pop("force_update", None)
-                    kwargs.pop("until_datetime", None)
-                    kwargs.pop("until_date", None)
-                    kwargs.pop("with_ttl", None)
-                    break
-
-            # Remove ignored params
-            kwargs_clone = kwargs.copy()
-            for param in ignore_params:
-                args_dict.pop(param, None)
-                kwargs_clone.pop(param, None)
-
-            # Create key based on argument names, argument values, and function source code
-            key = str(args_dict) + str(kwargs_clone) + str(func_source_code)
+            # Create key based on argument names, argument values, and function code
+            key = str(_cache_key_arguments(func_signature, args, kwargs, ignore_params))
+            key += func_code_hash
+            base_key = key
+            context_hash = use_hash = ""
+            if key_context is not None:
+                # State outside the arguments that decides the result, e.g. the
+                # configuration a provider builds its request from.
+                context = repr(key_context(*args, **kwargs))
+                context_hash = hashlib.sha256(context.encode("utf-8")).hexdigest()
+                use_hash = context_hash
+                if hold is not None:
+                    use_hash = held_context(base_key, context_hash, bool(call_force_update))
+                key = base_key + use_hash
 
             result: Optional[RetType | bytes] = None
             # Get cache file that is currently valid
             cache_file = CacheFileStore().get(
-                key, until_date=until_date, until_datetime=until_datetime, ttl_duration=with_ttl
+                key,
+                until_date=expiry["until_date"],
+                until_datetime=expiry["until_datetime"],
+                ttl_duration=expiry["with_ttl"],
             )
-            if not force_update and cache_file is not None:
+            if use_hash != context_hash:
+                if cache_file is None:
+                    # Nothing to keep: call for the current context, never store the
+                    # result under another one.
+                    switch_context(base_key, context_hash)
+                    key = base_key + context_hash
+                    cache_file = CacheFileStore().get(
+                        key,
+                        until_date=expiry["until_date"],
+                        until_datetime=expiry["until_datetime"],
+                        ttl_duration=expiry["with_ttl"],
+                    )
+                else:
+                    report_held(base_key, context_hash)
+            if not call_force_update and cache_file is not None:
                 # cache file is available
                 try:
                     logger.debug("Used cache file for function: " + func.__name__)
@@ -1012,21 +1215,26 @@ def cache_in_file(
                         result = cache_file.read()
                 except Exception as e:
                     logger.info(f"Read failed: {e}")
-                    # Fail gracefully - force creation
-                    force_update = True
-            if force_update or cache_file is None:
-                # Otherwise, call the function and save its result to the cache
+                    # Fail gracefully - recreate the cache file in this call
+                    call_force_update = True
+                    if use_hash != context_hash:
+                        # Recreate it for the current context, not the held one.
+                        switch_context(base_key, context_hash)
+                        key = base_key + context_hash
+            if call_force_update or cache_file is None:
+                # Otherwise, call the function and save its result to the cache.
+                # Call first: a call that raises leaves no empty cache file behind.
+                result = func(*args, **kwargs)
                 logger.debug("Created cache file for function: " + func.__name__)
                 cache_file = CacheFileStore().create(
                     key,
                     mode=mode,
                     delete=delete,
                     suffix=suffix,
-                    until_datetime=until_datetime,
-                    until_date=until_date,
-                    with_ttl=with_ttl,
+                    until_datetime=expiry["until_datetime"],
+                    until_date=expiry["until_date"],
+                    with_ttl=expiry["with_ttl"],
                 )
-                result = func(*args, **kwargs)
                 try:
                     # Assure we have an empty file
                     cache_file.truncate(0)
@@ -1042,3 +1250,42 @@ def cache_in_file(
         return wrapper
 
     return decorator
+
+
+def _cache_key_arguments(
+    signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    ignore_params: List[str],
+) -> dict[str, Any]:
+    """Return the call arguments that identify a cache entry.
+
+    Binds the arguments to the function's signature, so positional and keyword
+    passing give the same key and ``*args``/``**kwargs`` are included. Defaults
+    are not filled in; they are part of the function hash.
+
+    Args:
+        signature: Signature of the decorated (unwrapped) function.
+        args: Positional call arguments.
+        kwargs: Keyword call arguments, without the cache control parameters.
+        ignore_params: Parameter names to leave out of the key.
+
+    Returns:
+        The arguments by parameter name.
+    """
+    try:
+        arguments = dict(signature.bind_partial(*args, **kwargs).arguments)
+    except TypeError:
+        # Arguments that do not fit the signature (e.g. a wrapper that adds parameters).
+        arguments = {"*args": args, **kwargs}
+    var_keyword = next(
+        (p.name for p in signature.parameters.values() if p.kind is p.VAR_KEYWORD), None
+    )
+    if var_keyword in arguments:
+        # Copy: the dict collected by **kwargs is the one passed to the function.
+        arguments[var_keyword] = dict(arguments[var_keyword])
+    for param in ignore_params:
+        arguments.pop(param, None)
+        if var_keyword in arguments:
+            arguments[var_keyword].pop(param, None)
+    return arguments

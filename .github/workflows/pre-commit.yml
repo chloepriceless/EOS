@@ -12,6 +12,11 @@ jobs:
   pre-commit:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-    - uses: pre-commit/action@v3.0.1
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
+      with:
+        python-version-file: .python-version
+    - name: Install uv
+      run: python -m pip install uv==0.12.9
+    - name: Run pre-commit in the locked development environment
+      run: uv run --locked --exact --extra dev pre-commit run --all-files --show-diff-on-failure

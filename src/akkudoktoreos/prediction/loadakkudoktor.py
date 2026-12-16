@@ -4,11 +4,19 @@ from typing import Optional
 
 import numpy as np
 from loguru import logger
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.prediction.loadabc import LoadDataRecord, LoadProvider
-from akkudoktoreos.utils.datetimeutil import compare_datetimes, to_datetime, to_duration
+from akkudoktoreos.utils.datetimeutil import (
+    DateTime,
+    compare_datetimes,
+    to_datetime,
+    to_duration,
+)
+
+# The load adjustment ignores meters whose common period ended longer ago than this.
+LOAD_ADJUSTMENT_STALE_DAYS = 7
 
 
 class LoadAkkudoktorCommonSettings(SettingsBaseModel):
@@ -32,7 +40,7 @@ class LoadAkkudoktorDataRecord(LoadDataRecord):
     )
 
 
-class LoadAkkudoktor(LoadProvider):
+class LoadAkkudoktor(LoadProvider[LoadAkkudoktorDataRecord]):
     """Fetch Load forecast data from Akkudoktor load profiles."""
 
     records: list[LoadAkkudoktorDataRecord] = Field(
@@ -68,7 +76,7 @@ class LoadAkkudoktor(LoadProvider):
             raise ValueError(error_msg)
         return data_year_energy
 
-    def _update_data(self, force_update: Optional[bool] = False) -> None:
+    async def _update_data(self, force_update: Optional[bool] = False) -> None:
         """Adds the load means and standard deviations."""
         data_year_energy = self.load_data()
         # We provide prediction starting at start of day, to be compatible to old system.
@@ -84,7 +92,7 @@ class LoadAkkudoktor(LoadProvider):
                 "loadakkudoktor_mean_power_w": hourly_stats[0],
                 "loadakkudoktor_std_power_w": hourly_stats[1],
             }
-            self.update_value(date, values)
+            await self.update_value(date, values)
             date += to_duration("1 hour")
         # We are working on fresh data (no cache), report update time
         self.update_datetime = to_datetime(in_timezone=self.config.general.timezone)
@@ -93,12 +101,17 @@ class LoadAkkudoktor(LoadProvider):
 class LoadAkkudoktorAdjusted(LoadAkkudoktor):
     """Fetch Load forecast data from Akkudoktor load profiles with adjustment by measurements."""
 
+    # End of the load meter period last warned about as stale (warned once).
+    _stale_adjustment_reported_end: Optional[DateTime] = PrivateAttr(default=None)
+
     @classmethod
     def provider_id(cls) -> str:
         """Return the unique identifier for the LoadAkkudoktor provider."""
         return "LoadAkkudoktorAdjusted"
 
-    def _calculate_adjustment(self, data_year_energy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    async def _calculate_adjustment(
+        self, data_year_energy: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Calculate weekday and week end adjustment from total load measurement data.
 
         Returns:
@@ -110,25 +123,79 @@ class LoadAkkudoktorAdjusted(LoadAkkudoktor):
         weekend_adjust = np.zeros(24)
         weekend_adjust_weight = np.zeros(24)
 
-        if self.measurement.max_datetime is None:
-            # No measurements - return 0 adjustment
-            return (weekday_adjust, weekday_adjust)
+        if not self.config.measurement.load_emr_keys:
+            logger.info(
+                "LoadAkkudoktorAdjusted: measurement.load_emr_keys is not configured - "
+                "no load adjustment."
+            )
+            return (weekday_adjust, weekend_adjust)
+
+        # Compare against the period every load meter reports, not the whole store:
+        # other channels (PV, SoC) often reach further than the load meters.
+        period = await self.measurement.keys_common_period(
+            self.config.measurement.load_emr_keys, "LoadAkkudoktorAdjusted"
+        )
+        if period is None:
+            return (weekday_adjust, weekend_adjust)
+        min_dt, max_dt = period.first, period.last
+        if compare_datetimes(
+            max_dt.add(days=LOAD_ADJUSTMENT_STALE_DAYS), self.ems_start_datetime
+        ).lt:
+            # A week that old says nothing about the current load profile.
+            message = (
+                f"LoadAkkudoktorAdjusted: load meter '{period.last_key}' last reported at "
+                f"{max_dt}, more than {LOAD_ADJUSTMENT_STALE_DAYS} days ago - no load "
+                "adjustment."
+            )
+            if (
+                self._stale_adjustment_reported_end is not None
+                and compare_datetimes(self._stale_adjustment_reported_end, max_dt).equal
+            ):
+                logger.debug(message)
+            else:
+                self._stale_adjustment_reported_end = max_dt
+                logger.warning(message)
+            return (weekday_adjust, weekend_adjust)
 
         # compare predictions with real measurement - try to use last 7 days
-        compare_start = self.measurement.max_datetime - to_duration("7 days")
-        if compare_datetimes(compare_start, self.measurement.min_datetime).lt:
+        # Keep the hourly buckets on full hours (#1447).
+        compare_end = max_dt.start_of("hour")
+        compare_start = compare_end - to_duration("7 days")
+        if compare_datetimes(compare_start, min_dt).lt:
             # Not enough measurements for 7 days - use what is available
-            compare_start = self.measurement.min_datetime
-        compare_end = self.measurement.max_datetime
+            compare_start = min_dt.start_of("hour")
+            if compare_datetimes(compare_start, min_dt).lt:
+                compare_start = compare_start.add(hours=1)
+        if not compare_datetimes(compare_start, compare_end).lt:
+            # Less than one full hour of measurements - no adjustment yet
+            return (weekday_adjust, weekend_adjust)
         compare_interval = to_duration("1 hour")
 
-        load_total_kwh_array = self.measurement.load_total_kwh(
-            start_datetime=compare_start,
-            end_datetime=compare_end,
-            interval=compare_interval,
-        )
+        try:
+            load_total_kwh_array = await self.measurement.load_total_kwh(
+                start_datetime=compare_start,
+                end_datetime=compare_end,
+                interval=compare_interval,
+            )
+        except ValueError as exc:
+            self.measurement.report_conversion_failure(
+                "LoadAkkudoktorAdjusted",
+                f"Load adjustment: load meter energy conversion failed - no adjustment: {exc}",
+            )
+            return (weekday_adjust, weekend_adjust)
+        self.measurement.clear_conversion_failure("LoadAkkudoktorAdjusted")
+        missing_hours = int(np.isnan(load_total_kwh_array).sum())
+        if missing_hours:
+            logger.debug(
+                f"Load adjustment: {missing_hours} of {len(load_total_kwh_array)} hours lack "
+                "full load meter coverage and are skipped."
+            )
         compare_dt = compare_start
         for i in range(len(load_total_kwh_array)):
+            if np.isnan(load_total_kwh_array[i]):
+                # Unknown load (meter gap): no information about this hour.
+                compare_dt += compare_interval
+                continue
             load_total_wh = load_total_kwh_array[i] * 1000
             hour = compare_dt.hour
 
@@ -159,10 +226,10 @@ class LoadAkkudoktorAdjusted(LoadAkkudoktor):
 
         return (weekday_adjust, weekend_adjust)
 
-    def _update_data(self, force_update: Optional[bool] = False) -> None:
+    async def _update_data(self, force_update: Optional[bool] = False) -> None:
         """Adds the load means and standard deviations."""
         data_year_energy = self.load_data()
-        weekday_adjust, weekend_adjust = self._calculate_adjustment(data_year_energy)
+        weekday_adjust, weekend_adjust = await self._calculate_adjustment(data_year_energy)
         # We provide prediction starting at start of day, to be compatible to old system.
         # End date for prediction is prediction hours from now.
         date = self.ems_start_datetime.start_of("day")
@@ -182,7 +249,7 @@ class LoadAkkudoktorAdjusted(LoadAkkudoktor):
                 # Saturday, Sunday (5, 6)
                 value_adjusted = hourly_stats[0] + weekend_adjust[date.hour]
             values["loadforecast_power_w"] = max(0, value_adjusted)
-            self.update_value(date, values)
+            await self.update_value(date, values)
             date += to_duration("1 hour")
         # We are working on fresh data (no cache), report update time
         self.update_datetime = to_datetime(in_timezone=self.config.general.timezone)

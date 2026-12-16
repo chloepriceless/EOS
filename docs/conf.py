@@ -11,6 +11,12 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent
 SRC_DIR = PROJECT_ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
+# Local Sphinx extensions
+sys.path.insert(0, str(Path(__file__).parent / "_ext"))
+
+# Tell akkudoktoreos that it is imported for the documentation build
+# (see ConfigEOS.documentation_mode()).
+sys._called_from_sphinx = True  # type: ignore[attr-defined]
 
 from akkudoktoreos.core.version import __version__
 
@@ -33,10 +39,13 @@ extensions = [
     "sphinx_rtd_theme",
     "myst_parser",
     "sphinx_tabs.tabs",
+    "sphinxcontrib.mermaid",
+    "pyxrefindex",  # faster Python cross-reference search, see docs/_ext/pyxrefindex.py
 ]
 
 templates_path = ["_templates"]
-exclude_patterns = []
+# docs/agents/ holds instructions for coding agents, not user documentation.
+exclude_patterns = ["agents/**"]
 
 source_suffix = {
     ".rst": "restructuredtext",
@@ -64,6 +73,8 @@ myst_enable_extensions = [
     "attrs_inline",
     "attrs_block",
 ]
+# Render ```mermaid fences as diagrams, as GitHub does.
+myst_fence_as_directive = ["mermaid"]
 myst_url_schemes = {
     "http": None,
     "https": None,
@@ -141,3 +152,6 @@ napoleon_use_rtype = True
 napoleon_preprocess_types = False
 napoleon_type_aliases = None
 napoleon_attr_annotations = True
+
+# -- Options for mermaid -------------------------------------------------
+mermaid_output_format = "raw"  # rendered in the browser, no mmdc to be installed

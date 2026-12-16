@@ -4,9 +4,13 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, MutableMapping, Optional
+from typing import TYPE_CHECKING, Any, MutableMapping, Optional
 
 from loguru import logger
+
+if TYPE_CHECKING:
+    from loguru import Record
+
 
 from akkudoktoreos.core.coreabc import get_config
 from akkudoktoreos.server.server import (
@@ -40,6 +44,9 @@ LOG_PATTERN = re.compile(
 # Drop-on-overload settings
 EOSDASH_LOG_QUEUE_SIZE = 50
 EOSDASH_DROP_WARNING_INTERVAL = 5.0  # seconds
+
+# Seconds to wait for EOSdash to exit on request, before the process is killed
+EOSDASH_STOP_TIMEOUT = 5.0
 
 # The queue to handle dropping of EOSdash logs on overload
 eosdash_log_queue: asyncio.Queue | None = None
@@ -99,7 +106,7 @@ def _emit_drop_warning() -> None:
 
 
 def patch_loguru_record(
-    record: MutableMapping[str, Any],
+    record: "Record | MutableMapping[str, Any]",
     *,
     file_name: str,
     file_path: str,
@@ -178,8 +185,9 @@ async def forward_stream(stream: asyncio.StreamReader, prefix: str = "") -> None
 
     """
     buffer = bytearray()
+    eof = False
 
-    while True:
+    while not eof:
         try:
             chunk = await stream.readuntil(b"\n")
             buffer.extend(chunk)
@@ -192,11 +200,13 @@ async def forward_stream(stream: asyncio.StreamReader, prefix: str = "") -> None
             complete = False
 
         except asyncio.IncompleteReadError as e:
+            # The process ended, maybe without a newline after its last line.
             buffer.extend(e.partial)
-            complete = False
+            complete = True
+            eof = True
 
         if not buffer:
-            break  # true EOF
+            break
 
         # Enforce memory bound
         truncated = False
@@ -204,12 +214,16 @@ async def forward_stream(stream: asyncio.StreamReader, prefix: str = "") -> None
             buffer = buffer[:EOSDASH_LOG_MAX_LINE_BYTES]
             truncated = True
 
-            # Drain until newline or EOF
-            try:
-                while True:
+            # Drain the rest of the line
+            while not complete:
+                try:
                     await stream.readuntil(b"\n")
-            except (asyncio.LimitOverrunError, asyncio.IncompleteReadError):
-                pass
+                    complete = True
+                except asyncio.LimitOverrunError as e:
+                    await stream.readexactly(e.consumed)
+                except asyncio.IncompleteReadError:
+                    complete = True
+                    eof = True
 
         # If we don't yet have a full line, continue accumulating
         if not complete and not truncated:
@@ -406,3 +420,29 @@ async def supervise_eosdash() -> None:
         asyncio.create_task(forward_stream(eosdash_proc.stderr, prefix="[EOSdash] "))
 
     logger.info("EOSdash subprocess started successfully.")
+
+
+async def stop_eosdash() -> None:
+    """Stop the EOSdash process that EOS started.
+
+    EOS asks EOSdash to exit. EOS kills the process only when EOSdash does not exit within
+    ``EOSDASH_STOP_TIMEOUT`` seconds, as a page in progress can delay the exit of EOSdash.
+    """
+    global eosdash_proc
+
+    process = eosdash_proc
+    if process is None or process.returncode is not None:
+        eosdash_proc = None
+        return
+
+    logger.info("Stopping EOSdash subprocess...")
+    process.terminate()
+    try:
+        await asyncio.wait_for(process.wait(), timeout=EOSDASH_STOP_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"EOSdash subprocess did not exit within {EOSDASH_STOP_TIMEOUT} seconds, killing it"
+        )
+        process.kill()
+        await process.wait()
+    eosdash_proc = None

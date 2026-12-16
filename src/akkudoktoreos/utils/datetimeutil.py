@@ -24,6 +24,7 @@ Functions:
 ----------
 - `to_time`: Convert diverse time inputs into a `Time` or formatted string.
 - `to_datetime`: Convert diverse date/time inputs into a `DateTime` or formatted string.
+- `to_wall_datetime`: Like `to_datetime`, with datetime objects without timezone as wall time.
 - `to_duration`: Convert strings or numerics into a `Duration`.
 - `to_timezone`: Convert a UTC offset or geographic coordinate into a `Timezone` or its name.
 
@@ -32,7 +33,7 @@ Usage Examples:
     >>> to_time("15:30:00", in_timezone="Europe/Berlin")
     Time(17, 30, 0, tzinfo=Timezone('Europe/Berlin'))
 
-    >>> to_datetime("2024-10-13T15:30:00", in_timezone="Europe/Berlin")
+    >>> to_datetime("2024-10-13T15:30:00Z", in_timezone="Europe/Berlin")
     DateTime(2024, 10, 13, 17, 30, 0, tzinfo=Timezone('Europe/Berlin'))
 
     >>> to_duration("2 days 5 hours")
@@ -46,21 +47,34 @@ See each function's docstring for detailed argument options and examples.
 
 import datetime
 import re
-from typing import Any, List, Literal, Optional, Tuple, Union, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    List,
+    Literal,
+    Optional,
+    Tuple,
+    Union,
+    cast,
+    overload,
+)
 
 import pendulum
 from loguru import logger
+from pendulum import UTC as UTC
 from pendulum.tz.timezone import Timezone
 from pydantic import (
     GetCoreSchemaHandler,
 )
 from pydantic_core import core_schema
-from pydantic_extra_types.pendulum_dt import (  # make pendulum types pydantic
-    Date,
-    DateTime,
-    Duration,
-)
-from tzfpy import get_tz
+
+if TYPE_CHECKING:
+    # The Pydantic adapters validate Pendulum values; arithmetic and factory
+    # functions return the base types rather than the validation subclasses.
+    from pendulum import Date, DateTime, Duration
+else:
+    from pydantic_extra_types.pendulum_dt import Date, DateTime, Duration
 
 MAX_DURATION_STRING_LENGTH = 350
 
@@ -184,7 +198,7 @@ class Time(pendulum.Time):
         # Bypass __init__ and __new__ by directly casting the type
         time_obj.__class__ = cls  # This is safe since Time inherits from pendulum.Time
 
-        return time_obj
+        return cast(Time, time_obj)
 
     @classmethod
     def _serialize(cls, value: Optional["Time"]) -> str:
@@ -224,7 +238,7 @@ class Time(pendulum.Time):
         if self.tzinfo and other.tzinfo:
             # Convert both to UTC for comparison
             self_utc = self.in_timezone("UTC")
-            other_utc = other.in_timezone("UTC")
+            other_utc = cast(Time, other).in_timezone("UTC")
             return (self_utc.hour, self_utc.minute, self_utc.second, self_utc.microsecond) == (
                 other_utc.hour,
                 other_utc.minute,
@@ -259,7 +273,9 @@ class Time(pendulum.Time):
         """Convert to UTC timezone."""
         return self.in_timezone("UTC")
 
-    def in_timezone(self, timezone: Union[str, pendulum.Timezone]) -> "Time":
+    def in_timezone(
+        self, timezone: Union[str, pendulum.Timezone, pendulum.FixedTimezone]
+    ) -> "Time":
         """Convert to specified timezone."""
         if isinstance(timezone, str):
             timezone = pendulum.timezone(timezone)
@@ -267,7 +283,9 @@ class Time(pendulum.Time):
         if self.is_aware():
             # For timezone conversion, we need a reference date
             # Use today's date as reference
-            today = pendulum.today(self.tzinfo)
+            today = cast(Callable[[datetime.tzinfo | None], pendulum.DateTime], pendulum.today)(
+                self.tzinfo
+            )
             dt = today.at(self.hour, self.minute, self.second, self.microsecond)
             dt = dt.in_timezone(timezone)  # Convert to target timezone
             t = dt.time()  # Extract naiv time component
@@ -316,7 +334,7 @@ class Time(pendulum.Time):
         return self.format(time_format)
 
     @classmethod
-    def now(cls, tz: Union[str, pendulum.Timezone] = None) -> "Time":
+    def now(cls, tz: Union[str, pendulum.Timezone, None] = None) -> "Time":
         """Get current time with optional timezone."""
         if tz:
             if isinstance(tz, str):
@@ -336,7 +354,7 @@ class Time(pendulum.Time):
         )
 
 
-def _parse_time_string(time_str: str, default_date: pendulum.Date = None) -> pendulum.Time:
+def _parse_time_string(time_str: str, default_date: pendulum.Date | None = None) -> pendulum.Time:
     """Parse various time string formats with comprehensive patterns and timezone support.
 
     Supports a wide variety of time formats including:
@@ -387,7 +405,7 @@ def _parse_time_string(time_str: str, default_date: pendulum.Date = None) -> pen
         raise ValueError("Empty time string")
 
     # Extract timezone information first
-    timezone_info = None
+    timezone_info: pendulum.Timezone | pendulum.FixedTimezone | None = None
     time_part = time_str
 
     # Pattern for timezone at the end: +HH:MM, -HH:MM, +HHMM, -HHMM, UTC, GMT, EST, PST, etc.
@@ -416,8 +434,8 @@ def _parse_time_string(time_str: str, default_date: pendulum.Date = None) -> pen
             # Try to parse as a standard timezone name
             try:
                 timezone_info = pendulum.timezone(timezone_str)
-            except:
-                raise ValueError(f"Unknown timezone: {timezone_str}")
+            except Exception as e:
+                raise ValueError(f"Unknown timezone: {timezone_str}: {e}")
         elif re.match(r"[+-]\d{2}:?\d{2}", timezone_str):
             # Handle offset format like +05:30, -08:00, +0530, -0800
             clean_tz = timezone_str.replace(":", "")
@@ -654,12 +672,15 @@ def to_time(
             - pendulum.Time or pendulum.DateTime
             - datetime.time or datetime.datetime
             - strings like "14:30", "2:30 PM", "1430", "14:30:00.123", "2PM", "14h30"
+            - date/time strings (e.g. "2026-01-15T23:45")
             - int (e.g. 14 → 14:00)
             - float (e.g. 14.5 → 14:30)
             - tuple like (14,), (14, 30), (14, 30, 15)
 
         in_timezone: Optional timezone name or object (e.g., "Europe/Berlin").
-            Defaults to the local timezone.
+            Defaults to the local timezone. Date/time strings without an offset use this
+            timezone as their wall time; strings with `Z` or an offset represent an instant
+            that is converted to this timezone.
 
         to_naive: If True, return a timezone-naive Time object.
 
@@ -703,7 +724,9 @@ def to_time(
                     # Convert from original timezone to selected timezone
                     # For timezone conversion, we need a reference date
                     # Use today's date as reference
-                    today = pendulum.today(t.tzinfo)
+                    today = cast(
+                        Callable[[datetime.tzinfo | None], pendulum.DateTime], pendulum.today
+                    )(t.tzinfo)
                     dt = today.at(t.hour, t.minute, t.second, t.microsecond)
                     dt = dt.in_timezone(timezone)  # Convert to target timezone
                     t = dt.time()  # Extract time component (always naive)
@@ -746,7 +769,7 @@ def to_time(
                 tz_name = value.tzinfo.tzname(value)
                 # Safely get Pendulum timezone
                 try:
-                    timezone = pendulum.timezone(tz_name)
+                    timezone = pendulum.timezone(cast(str, tz_name))
                 except Exception:
                     # fallback to fixed offset if tz_name is something like 'UTC+02:00'
                     utc_offset = value.tzinfo.utcoffset(value)
@@ -754,7 +777,7 @@ def to_time(
                         utc_offset_total_seconds = 0.0
                     else:
                         utc_offset_total_seconds = utc_offset.total_seconds()
-                    timezone = pendulum.FixedTimezone(utc_offset_total_seconds // 60)
+                    timezone = pendulum.FixedTimezone(int(utc_offset_total_seconds // 60))
             pdt = pendulum.instance(value).in_tz(timezone)
             return finalize(pdt.time())
 
@@ -792,21 +815,28 @@ def to_time(
 
             # Fallback to pendulum's parser
             try:
-                dt = pendulum.parse(value, strict=False).in_tz(timezone)
+                dt = cast(
+                    pendulum.DateTime, pendulum.parse(value, tz=timezone, strict=False)
+                ).in_tz(timezone)
                 return finalize(dt.time())
             except Exception as e:
                 logger.trace(f"Pendulum parser failed for '{value}': {e}")
 
             # Try parsing with ISO time prefix
             try:
-                dt = pendulum.parse(f"T{value}", strict=False).in_tz(timezone)
+                dt = cast(
+                    pendulum.DateTime, pendulum.parse(f"T{value}", tz=timezone, strict=False)
+                ).in_tz(timezone)
                 return finalize(dt.time())
             except Exception as e:
                 logger.trace(f"ISO time parser failed for 'T{value}': {e}")
 
             # Try parsing as part of a full datetime
             try:
-                dt = pendulum.parse(f"2000-01-01 {value}", strict=False).in_tz(timezone)
+                dt = cast(
+                    pendulum.DateTime,
+                    pendulum.parse(f"2000-01-01 {value}", tz=timezone, strict=False),
+                ).in_tz(timezone)
                 return finalize(dt.time())
             except Exception as e:
                 logger.trace(f"Full datetime parser failed for '2000-01-01 {value}': {e}")
@@ -820,6 +850,63 @@ def to_time(
         raise
     except Exception as e:
         raise ValueError(f"Invalid time value: {value!r} of type: {type(value)}") from e
+
+
+# ISO 8601 date-times that name one instant: an explicit "Z" or UTC offset, e.g.
+# "2024-10-13T15:30:00Z", "2024-10-13T15:30:00.250+02:00", or the basic form
+# "20241013T153000Z" of database timestamps.
+_ISO_INSTANT_EXTENDED = re.compile(
+    r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})",
+    re.ASCII,
+)
+_ISO_INSTANT_BASIC = re.compile(r"(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)", re.ASCII)
+
+
+def _parse_iso_instant(value: str) -> Optional[pendulum.DateTime]:
+    """Parse an ISO 8601 date-time with an explicit UTC designator or offset.
+
+    These strings match none of the formats that `to_datetime` tries first (each is
+    combined with a timezone name), so they used to reach `pendulum.parse` only after
+    every format had failed. Parsing them directly gives the same instant at a
+    fraction of the cost; this path carries most string conversions in EOS, such as
+    database timestamps and API date-times.
+
+    Args:
+        value: The date-time string.
+
+    Returns:
+        The parsed date-time in the given offset, or None if `value` has another form
+        or an out-of-range field, so the caller can fall back to the generic parser.
+    """
+    match = _ISO_INSTANT_EXTENDED.fullmatch(value) or _ISO_INSTANT_BASIC.fullmatch(value)
+    if match is None:
+        return None
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    fraction = match.group(7) if match.re is _ISO_INSTANT_EXTENDED else None
+    offset = match.group(match.re.groups)
+    tzinfo: Timezone | pendulum.FixedTimezone
+    if offset == "Z":
+        tzinfo = UTC
+    else:
+        offset_minutes = int(offset[1:3]) * 60 + int(offset[4:6])
+        if offset_minutes >= 24 * 60:
+            return None
+        tzinfo = pendulum.FixedTimezone((-1 if offset[0] == "-" else 1) * offset_minutes * 60)
+    try:
+        # pendulum.datetime() is the factory pendulum.parse() uses, so the result also
+        # keeps the fold attribute that the generic path returns.
+        return pendulum.datetime(
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            int(fraction.ljust(6, "0")) if fraction else 0,
+            tz=tzinfo,
+        )
+    except ValueError:
+        return None
 
 
 @overload
@@ -851,7 +938,16 @@ def to_datetime(
 ) -> Union[DateTime, str]:
     """Convert a date input into a Pendulum DateTime object or a formatted string, with optional timezone handling.
 
-    This function handles various date input formats, adjusts for timezones, and provides flexibility for formatting and time adjustments. For date strings without explicit timezone information, the local timezone is assumed. Be aware that Pendulum DateTime objects created without a timezone default to UTC.
+    This function handles various date input formats, adjusts for timezones, and provides
+    flexibility for formatting and time adjustments. Date strings without explicit timezone
+    information represent wall-clock time in `in_timezone`, or in the local timezone if it is
+    omitted, regardless of whether they include minutes, seconds, or fractional seconds. Pass the
+    configured location's timezone as `in_timezone` to interpret its local date and time. For
+    example, `2026-01-15 23:45` in `Europe/Berlin` means `2026-01-15T23:45:00+01:00`.
+    Supplying this timezone during parsing preserves the local date and clock components instead
+    of first assuming UTC and shifting them during conversion. Explicit offsets and Unix
+    timestamps retain their instant when converted to the target timezone. Be aware that Pendulum
+    DateTime objects created without a timezone default to UTC.
 
     Args:
         date_input (Optional[Any]): The date input to convert. Supported types include:
@@ -872,6 +968,7 @@ def to_datetime(
         in_timezone (Optional[Union[str, Timezone]]): Specifies the target timezone for the result.
             - Can be a timezone string (e.g., "UTC", "Europe/Berlin") or a `pendulum.Timezone` object.
             - Defaults to the local timezone if not provided.
+            - Also defines the assumed timezone for strings without timezone information.
 
         to_naiv (Optional[bool]): If `True`, removes timezone information from the resulting datetime object.
             - Defaults to `False`.
@@ -894,6 +991,9 @@ def to_datetime(
         '2024-10-13T00:00:00+00:00'
 
         >>> to_datetime("2024-10-13T15:30:00", in_timezone="Europe/Berlin")
+        DateTime(2024, 10, 13, 15, 30, 0, tzinfo=Timezone('Europe/Berlin'))
+
+        >>> to_datetime("2024-10-13T15:30:00Z", in_timezone="Europe/Berlin")
         DateTime(2024, 10, 13, 17, 30, 0, tzinfo=Timezone('Europe/Berlin'))
 
         >>> to_datetime(date(2024, 10, 13), to_maxtime=True)
@@ -903,21 +1003,28 @@ def to_datetime(
         '2024-10-31 12:00:00'
     """
     # Timezone to convert to
+    timezone: Timezone | pendulum.FixedTimezone
     if in_timezone is None:
-        in_timezone = pendulum.local_timezone()
-    elif not isinstance(in_timezone, Timezone):
-        in_timezone = pendulum.timezone(in_timezone)
+        timezone = pendulum.local_timezone()
+    elif isinstance(in_timezone, Timezone):
+        timezone = in_timezone
+    else:
+        timezone = pendulum.timezone(in_timezone)
 
     if isinstance(date_input, DateTime):
         dt = date_input
     elif isinstance(date_input, Date):
         dt = pendulum.datetime(
-            year=date_input.year, month=date_input.month, day=date_input.day, tz=in_timezone
+            year=date_input.year, month=date_input.month, day=date_input.day, tz=timezone
         )
         if to_maxtime:
             dt = dt.end_of("day")
         else:
             dt = dt.start_of("day")
+    elif (
+        isinstance(date_input, str) and (iso_instant := _parse_iso_instant(date_input)) is not None
+    ):
+        dt = iso_instant
     elif isinstance(date_input, str):
         # Convert to timezone aware datetime
         dt = None
@@ -937,21 +1044,24 @@ def to_datetime(
             # DateTime input without timezone info
             try:
                 fmt_tz = f"{fmt} z"
-                dt_tz = f"{date_input} {in_timezone}"
+                dt_tz = f"{date_input} {timezone}"
                 dt = pendulum.from_format(dt_tz, fmt_tz)
                 logger.trace(
-                    f"Str Fmt converted: {dt}, tz={dt.tz} from {date_input}, tz={in_timezone}"
+                    f"Str Fmt converted: {dt}, tz={dt.tz} from {date_input}, tz={timezone}"
                 )
                 break
             except ValueError as e:
                 logger.trace(f"{date_input}, {fmt}, {e}")
                 dt = None
         else:
-            # DateTime input with timezone info
+            # The fallback also handles naive strings with omitted or fractional seconds.
+            # Interpret their clock components directly in the resolved location/local timezone.
+            # Parsing as UTC first and then converting would shift the clock and possibly the date.
+            # Explicit offsets take precedence over tz in Pendulum, preserving the input instant.
             try:
-                dt = pendulum.parse(date_input)
+                dt = cast(pendulum.DateTime, pendulum.parse(date_input, tz=timezone))
                 logger.trace(
-                    f"Pendulum Fmt converted: {dt}, tz={dt.tz} from {date_input}, tz={in_timezone}"
+                    f"Pendulum Fmt converted: {dt}, tz={dt.tz} from {date_input}, tz={timezone}"
                 )
             except pendulum.parsing.exceptions.ParserError as e:
                 logger.trace(f"Date string {date_input} does not match any Pendulum formats: {e}")
@@ -971,7 +1081,9 @@ def to_datetime(
         if dt is None:
             raise ValueError(f"Date string {date_input} does not match any known formats.")
     elif date_input is None:
-        dt = pendulum.now(tz=in_timezone)
+        dt = cast(Callable[[Timezone | pendulum.FixedTimezone], pendulum.DateTime], pendulum.now)(
+            timezone
+        )
     elif isinstance(date_input, datetime.datetime):
         dt = pendulum.instance(date_input)
     elif isinstance(date_input, datetime.date):
@@ -988,10 +1100,14 @@ def to_datetime(
         logger.error(error_msg)
         raise ValueError(error_msg)
 
+    # Every supported input branch produces a datetime or raises above.
+    if dt is None:
+        raise ValueError("Datetime conversion did not produce a value")
+
     # Represent in target timezone
-    dt_in_tz = dt.in_timezone(in_timezone)
+    dt_in_tz = dt.in_timezone(timezone)
     logger.trace(
-        f"\nTimezone adapted to: {in_timezone}\nfrom: {dt} tz={dt.timezone}\nto:   {dt_in_tz} tz={dt_in_tz.tz}"
+        f"\nTimezone adapted to: {timezone}\nfrom: {dt} tz={dt.timezone}\nto:   {dt_in_tz} tz={dt_in_tz.tz}"
     )
     dt = dt_in_tz
 
@@ -1009,6 +1125,53 @@ def to_datetime(
         return dt.to_iso8601_string()
 
     return dt
+
+
+def to_wall_datetime(value: Any, in_timezone: Optional[Union[str, Timezone]] = None) -> DateTime:
+    """Convert a date input whose wall-clock time without timezone applies in ``in_timezone``.
+
+    Like `to_datetime`, but a datetime object without timezone is read as wall-clock time in
+    `in_timezone` as well, like a string without timezone, and not as UTC. An explicit offset
+    or timezone keeps its instant.
+
+    Args:
+        value (Any): The date input, see `to_datetime`.
+        in_timezone (Optional[Union[str, Timezone]]): The timezone of an input without timezone
+            and of the result. Defaults to the local timezone.
+
+    Returns:
+        DateTime: The timezone-aware moment.
+
+    Raises:
+        ValueError: If `value` is not a valid or supported date input.
+
+    Example:
+        >>> to_wall_datetime(datetime.datetime(2026, 1, 15, 7), in_timezone="Europe/Berlin")
+        DateTime(2026, 1, 15, 7, 0, 0, tzinfo=Timezone('Europe/Berlin'))
+    """
+    if isinstance(value, datetime.datetime) and value.tzinfo is None:
+        value = value.isoformat()
+    return to_datetime(value, in_timezone=in_timezone)
+
+
+def to_iso_date(value: datetime.date | str) -> Date:
+    """Return a written ISO calendar date without interpreting it as an instant."""
+    if isinstance(value, datetime.datetime):
+        raise ValueError("An ISO calendar date must not include a time")
+    parsed = value if isinstance(value, datetime.date) else datetime.date.fromisoformat(value)
+    return pendulum.date(parsed.year, parsed.month, parsed.day)
+
+
+def to_aware_iso_datetime(value: datetime.datetime | str, *, in_timezone: str) -> DateTime:
+    """Parse an ISO instant with an explicit timezone and convert it to the requested zone."""
+    parsed = (
+        value
+        if isinstance(value, datetime.datetime)
+        else datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    )
+    if parsed.tzinfo is None:
+        raise ValueError("An ISO date-time requires a timezone")
+    return to_datetime(parsed.astimezone(datetime.timezone.utc), in_timezone=in_timezone)
 
 
 # to duration helper
@@ -1125,7 +1288,7 @@ def to_duration(
         '15 minutes'
 
         >>> to_duration("90 seconds", as_string="pandas")
-        '90S'
+        '90s'
 
         >>> to_duration("15 minutes", as_string="{M}m")
         '15m'
@@ -1158,8 +1321,9 @@ def to_duration(
                 duration = parsed  # Already a duration
             else:
                 # It's a DateTime, calculate duration from start of day
-                duration = parsed - parsed.start_of("day")
-        except pendulum.parsing.exceptions.ParserError as e:
+                parsed_datetime = cast(pendulum.DateTime, parsed)
+                duration = parsed_datetime - parsed_datetime.start_of("day")
+        except (pendulum.parsing.exceptions.ParserError, ArithmeticError) as e:
             logger.trace(f"Invalid Pendulum time string format '{input_value}': {e}")
 
             # Mitigate ReDoS vulnerability (#494) by checking input string length.
@@ -1170,30 +1334,34 @@ def to_duration(
                 logger.error(error_msg)
                 raise ValueError(error_msg)
 
-            # Handle strings like "2 days 5 hours 30 minutes"
-            matches = re.findall(r"(\d+)\s*(days?|hours?|minutes?|seconds?)", input_value)
-            if not matches:
+            # Handle strings like "2 days 5 hours 30 minutes" or "900.0 seconds", and the ones
+            # Pendulum writes (`in_words()`), e.g. "1 week 1 day".
+            # Every part must be understood: one that is left out would change the duration.
+            # The short units were ignored before, next to a long one ("1 hour 30 min").
+            # The words can not overlap, so the time to find them only grows with the length.
+            time_units = {
+                **dict.fromkeys(("week", "weeks"), 604800),
+                **dict.fromkeys(("day", "days"), 86400),
+                **dict.fromkeys(("hour", "hours", "hr", "hrs", "h"), 3600),
+                **dict.fromkeys(("minute", "minutes", "min", "mins"), 60),
+                **dict.fromkeys(("second", "seconds", "sec", "secs", "s"), 1),
+            }
+            words = [
+                word for word in re.findall(r"[\d.]+|[^\W\d]+|[^\s,]", input_value) if word != "and"
+            ]
+            try:
+                # A dot at the edge of a number is a separator that is not understood.
+                if not words or any(word[0] == "." or word[-1] == "." for word in words):
+                    raise ValueError("No duration")
+                total_seconds = sum(
+                    float(value) * time_units[unit]
+                    for value, unit in zip(words[::2], words[1::2], strict=True)
+                )
+                duration = pendulum.duration(seconds=total_seconds)
+            except (KeyError, OverflowError, ValueError) as ex:  # Overflow: "inf hours"
                 error_msg = f"Invalid time string format '{input_value}'"
                 logger.error(error_msg)
-                raise ValueError(error_msg)
-
-            total_seconds = 0
-            time_units = {
-                "day": 86400,
-                "hour": 3600,
-                "minute": 60,
-                "second": 1,
-            }
-            for value, unit in matches:
-                unit = unit.lower().rstrip("s")  # Normalize unit
-                if unit in time_units:
-                    total_seconds += int(value) * time_units[unit]
-                else:
-                    error_msg = f"Unsupported time unit: {unit}"
-                    logger.error(error_msg)
-                    raise ValueError(error_msg)
-
-            duration = pendulum.duration(seconds=total_seconds)
+                raise ValueError(error_msg) from ex
 
     else:
         error_msg = f"Unsupported input type: {type(input_value)}"
@@ -1216,6 +1384,13 @@ def to_duration(
 
     # Pandas frequency
     if as_string == "pandas":
+        if total_seconds <= 0:
+            error_msg = (
+                f"Cannot express a non-positive duration ({total_seconds} seconds) "
+                "as a pandas frequency string."
+            )
+            logger.error(error_msg)
+            raise ValueError(error_msg)
         # hours?
         if total_seconds % 3600 == 0:
             return f"{total_seconds // 3600}h"
@@ -1261,11 +1436,23 @@ def _canonicalize_tz_name(name: str) -> str:
     return _UTC_ALIASES.get(name.lower(), name)
 
 
+def _is_timezone_name(name: Optional[str]) -> bool:
+    """Return whether *name* names a timezone Pendulum (and the IANA database) knows."""
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        pendulum.timezone(name)
+    except (ValueError, KeyError):
+        return False
+    return True
+
+
 @overload
 def to_timezone(
     utc_offset: Optional[float] = None,
     location: Optional[Tuple[float, float]] = None,
     as_string: Literal[True] = True,
+    date_time: Optional[datetime.datetime] = None,
 ) -> str: ...
 
 
@@ -1274,6 +1461,7 @@ def to_timezone(
     utc_offset: Optional[float] = None,
     location: Optional[Tuple[float, float]] = None,
     as_string: Literal[False] | None = None,
+    date_time: Optional[datetime.datetime] = None,
 ) -> Timezone: ...
 
 
@@ -1281,8 +1469,9 @@ def to_timezone(
     utc_offset: Optional[float] = None,
     location: Optional[Tuple[float, float]] = None,
     as_string: Optional[bool] = False,
+    date_time: Optional[datetime.datetime] = None,
 ) -> Union[Timezone, str]:
-    """Determines the timezone either by UTC offset, geographic location, or local system timezone.
+    """Determines the timezone by UTC offset, geographic location, a date-time, or the local system.
 
     Timezone names that are semantically equivalent to UTC (e.g. ``GMT``, ``Z``,
     ``Etc/GMT``) are canonicalized to ``"UTC"`` before returning.
@@ -1292,10 +1481,15 @@ def to_timezone(
 
     Args:
         utc_offset (Optional[float]): UTC offset in hours. Positive for UTC+, negative for UTC-.
+            Gives the ``Etc/GMT`` zone of the offset; these exist for whole hours from -12 to +14.
         location (Optional[Tuple[float,float]]): A tuple containing latitude and longitude as floats.
         as_string (Optional[bool]):
             - If `True`, returns the timezone as a string (e.g., "America/New_York").
             - If `False` or not provided, returns a `Timezone` object for the timezone.
+        date_time (Optional[datetime.datetime]): A timezone-aware date-time (also a pandas
+            ``Timestamp`` or a Pendulum ``DateTime``). Gives the named timezone of its ``tzinfo``
+            (zoneinfo, pytz, Pendulum, ``datetime.timezone.utc``), else the ``Etc/GMT`` zone of
+            its UTC offset (e.g. for ``UTC+02:00`` fixed offsets or dateutil timezones).
 
     Returns:
         Union[Timezone, str]:
@@ -1303,11 +1497,15 @@ def to_timezone(
             - A `Timezone` object if `as_string` is `False` or not provided.
 
     Raises:
-        ValueError: If invalid inputs are provided.
+        ValueError: If invalid inputs are provided, e.g. a UTC offset without an ``Etc/GMT``
+            zone (not a whole hour, or outside -12 to +14) or a naive ``date_time``.
 
     Example:
-        >>> to_timezone(utc_offset=5.5, as_string=True)
-        'UTC+05:30'
+        >>> to_timezone(utc_offset=5, as_string=True)
+        'Etc/GMT-5'
+
+        >>> to_timezone(date_time=to_datetime("2024-10-13T15:30:00", in_timezone="Europe/Berlin"), as_string=True)
+        'Europe/Berlin'
 
         >>> to_timezone(location=(40.7128, -74.0060))
         <Timezone [America/New_York]>
@@ -1331,11 +1529,13 @@ def to_timezone(
         # NOTE: Etc/GMT sign convention is *inverted* relative to the common
         # expectation: Etc/GMT+5 means UTC-5.  We therefore flip the sign.
         hours = int(utc_offset)
-        minutes = int((abs(utc_offset) - abs(hours)) * 60)
         sign = "-" if utc_offset >= 0 else "+"
         offset_str = f"Etc/GMT{sign}{abs(hours)}"
-        if minutes > 0:
-            offset_str += f":{minutes:02}"
+        if hours != utc_offset or not _is_timezone_name(offset_str):
+            raise ValueError(
+                f"No timezone for UTC offset {utc_offset} hours: Etc/GMT zones exist for whole "
+                "hours from -12 to +14 only."
+            )
 
         if as_string:
             return offset_str
@@ -1347,6 +1547,10 @@ def to_timezone(
             lat, lon = location
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError(f"Invalid latitude/longitude: {lat}, {lon}")
+            # tzfpy loads its timezone polygons (~25 MB) on first use; import it
+            # only when a location lookup is actually needed.
+            from tzfpy import get_tz
+
             tz_name = get_tz(lon, lat)
             if not tz_name:
                 raise ValueError(
@@ -1360,6 +1564,29 @@ def to_timezone(
         if as_string:
             return tz_name
         return pendulum.timezone(tz_name)
+
+    # Handle the timezone of a date-time
+    if date_time is not None:
+        tzinfo = getattr(date_time, "tzinfo", None)
+        if tzinfo is None:
+            raise ValueError(f"Date-time without timezone: {date_time}")
+        # zoneinfo names its zone `key`, pytz `zone`, Pendulum `name`; str() covers the rest.
+        for candidate in (
+            getattr(tzinfo, "key", None),
+            getattr(tzinfo, "zone", None),
+            getattr(tzinfo, "name", None),
+            str(tzinfo),
+        ):
+            if _is_timezone_name(candidate):
+                zone_name = _canonicalize_tz_name(cast(str, candidate))
+                if as_string:
+                    return zone_name
+                return pendulum.timezone(zone_name)
+        offset = date_time.utcoffset()
+        offset_hours = offset.total_seconds() / 3600 if offset is not None else 0.0
+        if as_string:
+            return to_timezone(utc_offset=offset_hours, as_string=True)
+        return to_timezone(utc_offset=offset_hours)
 
     # Fallback to local timezone
     local_tz = pendulum.local_timezone()
@@ -1460,6 +1687,24 @@ class DatetimesComparisonResult:
         )
 
 
+def start_of_day(moment: DateTime) -> DateTime:
+    """Return the first moment of the local calendar day, also if midnight is skipped or repeated.
+
+    ``DateTime.start_of("day")`` can return 23:00 of the day before if the clock skips midnight,
+    as in America/Santiago, and the second midnight if there are two. Otherwise both are the same.
+
+    Args:
+        moment: Any moment of the day, in the time zone of the day.
+
+    Returns:
+        The first moment with the same local date.
+    """
+    first = moment.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    if first.date() == moment.date():
+        return first
+    return moment.replace(hour=0, minute=0, second=0, microsecond=0, fold=1)
+
+
 def compare_datetimes(
     dt1: DateTime,
     dt2: DateTime,
@@ -1505,6 +1750,7 @@ def compare_datetimes(
         DatetimesComparisonResult(equal=False, same_instant=True, time_diff=7200, timezone_diff=True, dst_diff=False, approximately_equal=True, ge=False, gt=False, le=True, lt=True)
     """
     # Normalize tolerance to seconds
+    tolerance_seconds: float
     if tolerance is None:
         tolerance_seconds = 0
     elif isinstance(tolerance, pendulum.Duration):

@@ -6,11 +6,11 @@ from typing import Optional, Union
 import pandas as pd
 import requests
 from loguru import logger
-from pydantic import Field, computed_field, field_validator
+from pydantic import Field, PrivateAttr, computed_field, field_validator
 
 from akkudoktoreos.adapter.adapterabc import AdapterProvider
 from akkudoktoreos.config.configabc import SettingsBaseModel
-from akkudoktoreos.core.coreabc import get_adapter
+from akkudoktoreos.core.coreabc import documentation_mode, get_adapter
 from akkudoktoreos.core.emplan import (
     DDBCInstruction,
     FRBCInstruction,
@@ -39,11 +39,12 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
             "description": (
                 "Mapping of EOS config keys to Home Assistant entity IDs.\n"
                 "The config key has to be given by a ‘/’-separated path\n"
-                "e.g. devices/batteries/0/capacity_wh"
+                "e.g. devices/batteries/battery1/profile_adjustment/nominal_capacity_wh\n"
+                "Devices are addressed by their device_id. The setting must exist."
             ),
             "examples": [
                 {
-                    "devices/batteries/0/capacity_wh": "sensor.battery1_capacity",
+                    "devices/batteries/battery1/profile_adjustment/nominal_capacity_wh": "sensor.battery1_capacity",
                 }
             ],
         },
@@ -94,11 +95,15 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
     device_measurement_entity_ids: Optional[dict[str, str]] = Field(
         default=None,
         json_schema_extra={
-            "description": "Mapping of EOS measurement keys used by device (resource) simulations to Home Assistant entity IDs.",
+            "description": (
+                "Mapping of EOS device measurement keys to Home Assistant entity IDs. "
+                "Registered keys such as 'battery1-soc-factor' are accepted; legacy "
+                "underscore spellings are resolved when they uniquely match a registered key."
+            ),
             "examples": [
                 {
-                    "ev11_soc_factor": "sensor.ev11_soc_factor",
-                    "battery1_soc_factor": "sensor.battery1_soc_factor",
+                    "ev11-soc-factor": "sensor.ev11_soc_factor",
+                    "battery1-soc-factor": "sensor.battery1_soc_factor",
                 }
             ],
         },
@@ -143,10 +148,19 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
     @property
     def homeassistant_entity_ids(self) -> list[str]:
         """Entity IDs available at Home Assistant."""
+        if documentation_mode():
+            # Documentation shows no runtime state.
+            return []
         try:
             adapter_eos = get_adapter()
-            result = adapter_eos.provider_by_id("HomeAssistant").get_homeassistant_entity_ids()
-        except:
+            provider = adapter_eos.provider_by_id("HomeAssistant")
+        except Exception:
+            return []
+        if not isinstance(provider, HomeAssistantAdapter):
+            raise TypeError("HomeAssistant provider must be a HomeAssistantAdapter")
+        try:
+            result = provider.get_homeassistant_entity_ids()
+        except Exception:
             return []
         return result
 
@@ -154,10 +168,19 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
     @property
     def eos_solution_entity_ids(self) -> list[str]:
         """Entity IDs for optimization solution available at EOS."""
+        if documentation_mode():
+            # Documentation shows no runtime state.
+            return []
         try:
             adapter_eos = get_adapter()
-            result = adapter_eos.provider_by_id("HomeAssistant").get_eos_solution_entity_ids()
-        except:
+            provider = adapter_eos.provider_by_id("HomeAssistant")
+        except Exception:
+            return []
+        if not isinstance(provider, HomeAssistantAdapter):
+            raise TypeError("HomeAssistant provider must be a HomeAssistantAdapter")
+        try:
+            result = provider.get_eos_solution_entity_ids()
+        except Exception:
             return []
         return result
 
@@ -165,12 +188,19 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
     @property
     def eos_device_instruction_entity_ids(self) -> list[str]:
         """Entity IDs for energy management instructions available at EOS."""
+        if documentation_mode():
+            # Documentation shows no runtime state.
+            return []
         try:
             adapter_eos = get_adapter()
-            result = adapter_eos.provider_by_id(
-                "HomeAssistant"
-            ).get_eos_device_instruction_entity_ids()
-        except:
+            provider = adapter_eos.provider_by_id("HomeAssistant")
+        except Exception:
+            return []
+        if not isinstance(provider, HomeAssistantAdapter):
+            raise TypeError("HomeAssistant provider must be a HomeAssistantAdapter")
+        try:
+            result = provider.get_eos_device_instruction_entity_ids()
+        except Exception:
             return []
         return result
 
@@ -203,6 +233,8 @@ class HomeAssistantAdapterCommonSettings(SettingsBaseModel):
 
 
 class HomeAssistantAdapter(AdapterProvider):
+    _legacy_device_measurement_key_warning_emitted: bool = PrivateAttr(default=False)
+
     @classmethod
     def provider_id(cls) -> str:
         """Return the unique identifier for the adapter provider."""
@@ -256,9 +288,25 @@ class HomeAssistantAdapter(AdapterProvider):
             optimization_solution_keys = self.config.optimization.keys
             for key in sorted(optimization_solution_keys):
                 solution_entity_ids.append(self._entity_id_from_solution_key(key))
-        except:
+        except Exception:
             solution_entity_ids = []
         return solution_entity_ids
+
+    @staticmethod
+    def _resolve_device_measurement_key(measurement_key: str, registered_keys: set[str]) -> str:
+        """Resolve a legacy underscore alias to one registered device measurement key."""
+        if measurement_key in registered_keys:
+            return measurement_key
+
+        aliases = {key for key in registered_keys if key.replace("-", "_") == measurement_key}
+        if len(aliases) == 1:
+            return next(iter(aliases))
+        if len(aliases) > 1:
+            logger.warning(
+                "Ambiguous legacy device measurement key '{}'; leaving it unchanged.",
+                measurement_key,
+            )
+        return measurement_key
 
     def _entity_id_from_resource_id(self, resource_id: str) -> str:
         return HOMEASSISTANT_ENTITY_ID_PREFIX + resource_id
@@ -419,9 +467,40 @@ class HomeAssistantAdapter(AdapterProvider):
             # Preserve original state for enums and free-text states
             return raw_state
 
-    def _update_data(self) -> None:
+    def _read_measurement_value(self, entity_id: str) -> Optional[float]:
+        """Read the state of an entity as a numeric measurement value.
+
+        The state is converted with :meth:`_convert_entity_state`. An entity that is
+        ``unavailable``, ``unknown`` or ``none`` is a missing reading, not an error.
+
+        Args:
+            entity_id: The Home Assistant entity ID to read.
+
+        Returns:
+            The measurement value, or ``None`` when the entity has no state, or is
+            unavailable or unknown.
+
+        Raises:
+            ValueError: If the state is not numeric, e.g. ``"playing"`` or ``"on"``.
+        """
+        state = self.get_entity_state(entity_id)
+        if not state:
+            return None
+        value = self._convert_entity_state(state)
+        if value is None:
+            logger.debug(f"Entity {entity_id} is {state}: no measurement value this run")
+            return None
+        if isinstance(value, (bool, str)):
+            raise ValueError(f"State '{state}' of entity '{entity_id}' is not a number.")
+        return value
+
+    async def _update_data(self) -> None:
         stage = self.ems.stage()
         if stage == EnergyManagementStage.DATA_ACQUISITION:
+            # Device states (e.g. SoC) are read now: stamp them with the unrounded run
+            # time, not the slot start, so freshness checks see their real age (#1447).
+            # Meter readings stay on the slot start: energy is aggregated per slot.
+            measured_at = self.ems.observation_datetime
             # Sync configuration
             entity_ids = self.config.adapter.homeassistant.config_entity_ids
             if entity_ids:
@@ -433,26 +512,50 @@ class HomeAssistantAdapter(AdapterProvider):
                         state = self.get_entity_state(entity_id)
                         logger.debug(f"Entity {entity_id}: {state}")
                         value = self._convert_entity_state(state)
-                        if value:
-                            self.config.set_nested_value(config_key, value)
+                        if value is None:
+                            # Entity unavailable or unknown: keep the configured value.
+                            # 0 and False are values and are applied.
+                            continue
+                        try:
+                            # Only update an existing setting. Setting a path that names
+                            # no setting, e.g. a device that is not configured, would
+                            # silently add a new device.
+                            self.config.get_nested_value(config_key)
+                        except (AttributeError, IndexError, KeyError) as e:
+                            raise ValueError(
+                                f"Config key '{config_key}' of entity '{entity_id}' is not "
+                                f"an existing setting: {e}"
+                            ) from e
+                        self.config.set_nested_value(config_key, value)
                     except Exception as e:
                         logger.error(f"{e}")
 
             # Retrieve measurements necessary for device simulations
             entity_ids = self.config.adapter.homeassistant.device_measurement_entity_ids
             if entity_ids:
+                registered_measurement_keys = set(self.config.devices.measurement_keys)
                 for (
                     measurement_key,
                     entity_id,
                 ) in entity_ids.items():
+                    resolved_measurement_key = self._resolve_device_measurement_key(
+                        measurement_key, registered_measurement_keys
+                    )
+                    if resolved_measurement_key != measurement_key:
+                        if not self._legacy_device_measurement_key_warning_emitted:
+                            logger.warning(
+                                "Legacy device measurement key '{}' mapped to registered key '{}'.",
+                                measurement_key,
+                                resolved_measurement_key,
+                            )
+                            self._legacy_device_measurement_key_warning_emitted = True
+                        measurement_key = resolved_measurement_key
                     if entity_id:
                         try:
-                            state = self.get_entity_state(entity_id)
-                            logger.debug(f"Entity {entity_id}: {state}")
-                            if state:
-                                measurement_value = float(state)
-                                self.measurement.update_value(
-                                    self.ems_start_datetime, measurement_key, measurement_value
+                            measurement_value = self._read_measurement_value(entity_id)
+                            if measurement_value is not None:
+                                await self.measurement.update_value(
+                                    measured_at, measurement_key, measurement_value
                                 )
                         except Exception as e:
                             logger.error(f"{e}")
@@ -469,11 +572,9 @@ class HomeAssistantAdapter(AdapterProvider):
                         measurement_keys.append(measurement_key)
                         self.config.measurement.load_emr_keys = measurement_keys
                     try:
-                        state = self.get_entity_state(entity_id)
-                        logger.debug(f"Entity {entity_id}: {state}")
-                        if state:
-                            measurement_value = float(state)
-                            self.measurement.update_value(
+                        measurement_value = self._read_measurement_value(entity_id)
+                        if measurement_value is not None:
+                            await self.measurement.update_value(
                                 self.ems_start_datetime, measurement_key, measurement_value
                             )
                     except Exception as e:
@@ -491,11 +592,9 @@ class HomeAssistantAdapter(AdapterProvider):
                         measurement_keys.append(measurement_key)
                         self.config.measurement.grid_export_emr_keys = measurement_keys
                     try:
-                        state = self.get_entity_state(entity_id)
-                        logger.debug(f"Entity {entity_id}: {state}")
-                        if state:
-                            measurement_value = float(state)
-                            self.measurement.update_value(
+                        measurement_value = self._read_measurement_value(entity_id)
+                        if measurement_value is not None:
+                            await self.measurement.update_value(
                                 self.ems_start_datetime, measurement_key, measurement_value
                             )
                     except Exception as e:
@@ -513,11 +612,9 @@ class HomeAssistantAdapter(AdapterProvider):
                         measurement_keys.append(measurement_key)
                         self.config.measurement.grid_import_emr_keys = measurement_keys
                     try:
-                        state = self.get_entity_state(entity_id)
-                        logger.debug(f"Entity {entity_id}: {state}")
-                        if state:
-                            measurement_value = float(state)
-                            self.measurement.update_value(
+                        measurement_value = self._read_measurement_value(entity_id)
+                        if measurement_value is not None:
+                            await self.measurement.update_value(
                                 self.ems_start_datetime, measurement_key, measurement_value
                             )
                     except Exception as e:
@@ -535,11 +632,9 @@ class HomeAssistantAdapter(AdapterProvider):
                         measurement_keys.append(measurement_key)
                         self.config.measurement.pv_production_emr_keys = measurement_keys
                     try:
-                        state = self.get_entity_state(entity_id)
-                        logger.debug(f"Entity {entity_id}: {state}")
-                        if state:
-                            measurement_value = float(state)
-                            self.measurement.update_value(
+                        measurement_value = self._read_measurement_value(entity_id)
+                        if measurement_value is not None:
+                            await self.measurement.update_value(
                                 self.ems_start_datetime, measurement_key, measurement_value
                             )
                     except Exception as e:
@@ -555,13 +650,16 @@ class HomeAssistantAdapter(AdapterProvider):
             if optimization_solution and entity_ids:
                 df = optimization_solution.solution.to_dataframe()
                 now = pd.Timestamp.now(tz=df.index.tz)
-                row = df.loc[:now].iloc[-1]  # Last known value before now
-                for entity_id in entity_ids:
-                    solution_key = entity_id[len(HOMEASSISTANT_ENTITY_ID_PREFIX) :]
-                    try:
-                        self.set_entity_state(entity_id, row[solution_key])
-                    except Exception as e:
-                        logger.error(f"{e}")
+                rows = df.loc[:now]
+                end = optimization_solution.valid_until
+                if not rows.empty and (end is None or now.timestamp() < end.timestamp()):
+                    row = rows.iloc[-1]
+                    for entity_id in entity_ids:
+                        solution_key = entity_id[len(HOMEASSISTANT_ENTITY_ID_PREFIX) :]
+                        try:
+                            self.set_entity_state(entity_id, row[solution_key])
+                        except Exception as e:
+                            logger.error(f"{e}")
             # Currently active instructions
             instructions = self.ems.plan().get_active_instructions()
             entity_ids = self.config.adapter.homeassistant.device_instruction_entity_ids
@@ -574,6 +672,13 @@ class HomeAssistantAdapter(AdapterProvider):
                             attributes = {
                                 "operation_mode_factor": instruction.operation_mode_factor,
                             }
+                            if (
+                                isinstance(instruction, FRBCInstruction)
+                                and instruction.peak_shaving_threshold_w is not None
+                            ):
+                                attributes["peak_shaving_threshold_w"] = (
+                                    instruction.peak_shaving_threshold_w
+                                )
                             try:
                                 self.set_entity_state(entity_id, state, attributes)
                             except Exception as e:

@@ -3,6 +3,12 @@
 
 **Build optimized energy management plans for your home automation**
 
+EOS uses OHMRAKEL42 for scheduled and on-demand planning of batteries, electric vehicles,
+household appliances and heat pumps. Existing integrations can continue using the documented
+GENETIC and GENETIC0 interfaces. Back up your configuration and stored data before upgrading.
+See [how OHMRAKEL42 plans](docs/akkudoktoreos/optimohmrakel42.md) and the
+[upgrade guide](docs/akkudoktoreos/upgrade-ohmrakel42.md).
+
 AkkudoktorEOS is a comprehensive solution for simulating and optimizing energy systems based on
 renewable sources. Optimize your photovoltaic systems, battery storage, load management, and
 electric vehicles while considering real-time electricity pricing.
@@ -43,6 +49,17 @@ automation system. If you do not use a home automation system or you feel uncomf
 the configuration effort needed for the integration you should better use other solutions.
 
 ## Quick Start
+
+### Upgrading an existing installation?
+
+OHMRAKEL42 plans batteries, EV charging, appliances and heating. EOS migrates old
+optimization settings at startup. POST /v1/optimize keeps its configured-device
+contract. The hourly POST /optimize and both historical PDF routes are deprecated.
+
+Read the [upgrade guide](docs/akkudoktoreos/upgrade-ohmrakel42.md) and
+[changelog](CHANGELOG.md#unreleased) before updating an existing installation.
+
+### Start with Docker
 
 Run EOS with Docker (access dashboard at `http://localhost:8504`):
 
@@ -111,21 +128,61 @@ To install the **Akkudoktor-EOS** add-on in Home Assistant:
 
    Click **Open Web UI** in the add-on panel.
 
-5. **Configure EOS** (optional):
-   In the dashboard, go to:
-
-   ```
-   Config
-   ```
+5. **Configure EOS**:
+   In the dashboard, go to **Setup** for the first configuration step by step, or to **Config**
+   for all settings.
 
 ### Docker (Recommended)
+
+1. **create docker compose file**:
+
+```yaml
+services:
+  eos:
+    image: akkudoktor/eos:latest
+    container_name: akkudoktoreos
+    restart: unless-stopped
+    environment:
+      - OPENBLAS_NUM_THREADS=1
+      - OMP_NUM_THREADS=1
+      - MKL_NUM_THREADS=1
+      - EOS_SERVER__HOST=0.0.0.0
+      - EOS_SERVER__PORT=8503
+      - EOS_SERVER__EOSDASH_HOST=0.0.0.0
+      - EOS_SERVER__EOSDASH_PORT=8504
+      # Change this to a random secret, e.g. output of: openssl rand -hex 32
+      - EOS_SERVER__EOSDASH_SESSKEY=change-me
+    ports:
+      - "8503:8503"   # EOS API
+      - "8504:8504"   # EOSdash
+    volumes:
+      - ./data:/data
+```
+
+2. **create a .env file with the secret**:
+
+```bash
+echo "EOS_SESSKEY=$(openssl rand -hex 16)" > .env
+```
+
+3. **pull image and start**:
 
 ```bash
 docker pull akkudoktor/eos:latest
 docker compose up -d
 ```
 
-Access the API at `http://localhost:8503` (docs at `http://localhost:8503/docs`)
+4. **Access EOS**:
+
+   - API: http://localhost:8503
+   - API docs: http://localhost:8503/docs
+   - EOSdash: http://localhost:8504
+
+Configuration and data are stored in `./data`.
+
+> **Note:** The `docker-compose.yaml` in the repository root is intended for development
+> (it builds the image locally and relies on the repository's `.env`). Use the file above
+> if you only want to run the published image.
 
 ### From Source
 
@@ -165,7 +222,8 @@ export EOS_DIR=/path/to/your/config
 
 ### Configuration Methods
 
-1. **EOSdash** (Recommended) - Web interface at `http://localhost:8504`
+1. **EOSdash** (Recommended) - Web interface at `http://localhost:8504`, with a setup assistant
+   for the first configuration (menu **Setup**)
 2. **Manual** - Edit `EOS.config.json` directly
 3. **API** - Use the [Server API](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json)
 

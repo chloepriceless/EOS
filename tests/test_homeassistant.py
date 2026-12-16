@@ -1,11 +1,17 @@
 import os
 import subprocess
 from pathlib import Path
-from typing import Optional
+from types import SimpleNamespace
+from typing import Optional, cast
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 from pydantic import ValidationError
+
+import akkudoktoreos.adapter.homeassistant as homeassistant_module
+from akkudoktoreos.adapter.homeassistant import HomeAssistantAdapter
+from akkudoktoreos.core.ems import EnergyManagementStage
 
 
 class TestHomeAssistantAddon:
@@ -48,7 +54,7 @@ class TestHomeAssistantAddon:
         readme_path = self.root / "README.md"
         assert readme_path.is_file(), "README.md must exist in the repository root."
 
-        content = readme_path.read_text()
+        content = readme_path.read_text(encoding="utf-8")
         assert len(content.strip()) > 0, "README.md is empty"
 
         print(f"✓ README.md exists ({len(content)} bytes)")
@@ -58,7 +64,7 @@ class TestHomeAssistantAddon:
         docs_path = self.root / "DOCS.md"
         assert docs_path.is_file(), "DOCS.md must exist in the repository root for add-on documentation."
 
-        content = docs_path.read_text()
+        content = docs_path.read_text(encoding="utf-8")
         assert len(content.strip()) > 0, "DOCS.md is empty"
 
         print(f"✓ DOCS.md exists ({len(content)} bytes)")
@@ -284,11 +290,11 @@ class TestHomeAssistantAddon:
             assert isinstance(ingress_port, int), "ingress_port must be an integer"
             assert 1 <= ingress_port <= 65535, "ingress_port must be a valid port number"
 
-            # Ingress port should NOT be in ports section
+            # The dashboard port is optional and has no host mapping by default.
             ports = cfg.get("ports", {})
             port_key = f"{ingress_port}/tcp"
-            assert port_key not in ports, \
-                f"Port {ingress_port} is used for ingress and should not be in 'ports' section"
+            assert port_key in ports, f"Port {ingress_port} must be configurable in 'ports'"
+            assert ports[port_key] is None, "Ingress port must be unpublished by default"
 
         # Validate URL if present
         if "url" in cfg:
@@ -330,14 +336,291 @@ class TestHomeAssistantAddon:
 
         ingress_port = cfg["ingress_port"]
 
-        # The ingress port should NOT be in the ports section
+        # A null mapping lets users opt in to host publication while preserving ingress.
         ports = cfg.get("ports", {})
         port_key = f"{ingress_port}/tcp"
-
-        if port_key in ports:
-            pytest.fail(
-                f"Port {ingress_port} is used for ingress but also listed in 'ports' section. "
-                f"Remove it from 'ports' to avoid conflicts."
-            )
+        assert port_key in ports, f"Port {ingress_port} must be configurable in 'ports'"
+        assert ports[port_key] is None, "Ingress port must be unpublished by default"
 
         print(f"✓ Ingress configuration valid (port {ingress_port})")
+
+
+class _HomeAssistantAdapterHarness:
+    """Provide synthetic adapter dependencies without a Home Assistant instance."""
+
+    _update_data = HomeAssistantAdapter._update_data
+    _convert_entity_state = HomeAssistantAdapter._convert_entity_state
+    _read_measurement_value = HomeAssistantAdapter._read_measurement_value
+    _resolve_device_measurement_key = staticmethod(
+        HomeAssistantAdapter._resolve_device_measurement_key
+    )
+
+    def __init__(self, configured_key: str, registered_keys: set[str]) -> None:
+        homeassistant = SimpleNamespace(
+            config_entity_ids=None,
+            device_measurement_entity_ids={configured_key: "sensor.synthetic_battery_soc"},
+            load_emr_entity_ids=None,
+            grid_export_emr_entity_ids=None,
+            grid_import_emr_entity_ids=None,
+            pv_production_emr_entity_ids=None,
+        )
+        self.config = SimpleNamespace(
+            adapter=SimpleNamespace(homeassistant=homeassistant),
+            devices=SimpleNamespace(measurement_keys=list(registered_keys)),
+        )
+        self.ems = SimpleNamespace(
+            stage=lambda: EnergyManagementStage.DATA_ACQUISITION,
+            observation_datetime=object(),
+        )
+        self.ems_start_datetime = object()
+        self.measurement = SimpleNamespace(update_value=AsyncMock())
+        self.get_entity_state = lambda _entity_id: "0.75"
+        self._legacy_device_measurement_key_warning_emitted = False
+
+
+class TestHomeAssistantDeviceMeasurementKeys:
+    @pytest.fixture(autouse=True)
+    def cec_databases(self):
+        """This adapter test needs no CEC reference-device data."""
+        yield None
+
+    @pytest.mark.asyncio
+    async def test_maps_legacy_key_at_observation_time(self) -> None:
+        adapter = _HomeAssistantAdapterHarness(
+            "battery1_soc_factor", {"battery1-soc-factor"}
+        )
+
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+        adapter.measurement.update_value.assert_awaited_once_with(
+            adapter.ems.observation_datetime, "battery1-soc-factor", 0.75
+        )
+        assert adapter.ems.observation_datetime is not adapter.ems_start_datetime
+
+    @pytest.mark.asyncio
+    async def test_warns_only_once_when_mapping_legacy_key(self, monkeypatch) -> None:
+        adapter = _HomeAssistantAdapterHarness(
+            "battery1_soc_factor", {"battery1-soc-factor"}
+        )
+        mock_logger = Mock()
+        monkeypatch.setattr(homeassistant_module, "logger", mock_logger)
+
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+        mock_logger.warning.assert_called_once_with(
+            "Legacy device measurement key '{}' mapped to registered key '{}'.",
+            "battery1_soc_factor",
+            "battery1-soc-factor",
+        )
+
+    def test_preserves_canonical_key(self) -> None:
+        assert HomeAssistantAdapter._resolve_device_measurement_key(
+            "battery1-soc-factor", {"battery1-soc-factor"}
+        ) == "battery1-soc-factor"
+
+    def test_preserves_unknown_custom_key(self) -> None:
+        assert HomeAssistantAdapter._resolve_device_measurement_key(
+            "custom_measurement", {"battery1-soc-factor"}
+        ) == "custom_measurement"
+
+    def test_does_not_guess_ambiguous_legacy_key(self) -> None:
+        key = "battery_1_soc_factor"
+        registered_keys = {"battery-1-soc-factor", "battery_1-soc-factor"}
+
+        assert HomeAssistantAdapter._resolve_device_measurement_key(key, registered_keys) == key
+
+
+class TestHomeAssistantMeasurementEntities:
+    """Measurement readings of entities that report no usable state."""
+
+    @pytest.fixture(autouse=True)
+    def cec_databases(self):
+        """This adapter test needs no CEC reference-device data."""
+        yield None
+
+    GROUPS = [
+        "device_measurement_entity_ids",
+        "load_emr_entity_ids",
+        "grid_export_emr_entity_ids",
+        "grid_import_emr_entity_ids",
+        "pv_production_emr_entity_ids",
+    ]
+
+    def test_documented_soc_template_requires_valid_percentage(self) -> None:
+        """The adapter guide must not turn a missing reading into a full battery."""
+        root = Path(__file__).resolve().parents[1]
+        guide = root / "docs/akkudoktoreos/adapter/adapterhomeassistant.md"
+        section = guide.read_text(encoding="utf-8").split("### Example: Battery SoC conversion", 1)[1]
+        block = section.split("```yaml", 1)[1].split("```", 1)[0]
+        sensor = yaml.safe_load(block)["template"][0]["sensor"][0]
+
+        assert sensor["availability"] == (
+            "{{ states('sensor.battery1_soc_percent') | is_number and "
+            "0 <= (states('sensor.battery1_soc_percent') | float(-1)) <= 100 }}"
+        )
+        assert sensor["state"] == (
+            "{{ (states('sensor.battery1_soc_percent') | float / 100) | round(3) }}"
+        )
+        assert sensor["state_class"] == "measurement"
+
+    def _adapter(self, group: str, state: str) -> _HomeAssistantAdapterHarness:
+        adapter = _HomeAssistantAdapterHarness("battery1-soc-factor", {"battery1-soc-factor"})
+        homeassistant = adapter.config.adapter.homeassistant
+        homeassistant.device_measurement_entity_ids = None
+        entity_id = "sensor.synthetic"
+        if group == "device_measurement_entity_ids":
+            homeassistant.device_measurement_entity_ids = {"battery1-soc-factor": entity_id}
+        else:
+            setattr(homeassistant, group, [entity_id])
+            adapter.config.measurement = SimpleNamespace(
+                load_emr_keys=None,
+                grid_export_emr_keys=None,
+                grid_import_emr_keys=None,
+                pv_production_emr_keys=None,
+            )
+        adapter.get_entity_state = lambda _entity_id: state
+        return adapter
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("group", "state"),
+        list(zip(GROUPS, ["unavailable", "unknown", "none", "unavailable", "unknown"])),
+    )
+    async def test_skips_entity_without_state(self, group, state, monkeypatch) -> None:
+        adapter = self._adapter(group, state)
+        mock_logger = Mock()
+        monkeypatch.setattr(homeassistant_module, "logger", mock_logger)
+
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+        adapter.measurement.update_value.assert_not_awaited()
+        mock_logger.error.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("group", GROUPS)
+    async def test_stores_numeric_state(self, group) -> None:
+        adapter = self._adapter(group, "12.5")
+
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+        adapter.measurement.update_value.assert_awaited_once()
+        assert adapter.measurement.update_value.await_args.args[2] == 12.5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["playing", "on"])
+    async def test_reports_non_numeric_state(self, state, monkeypatch) -> None:
+        adapter = self._adapter("load_emr_entity_ids", state)
+        mock_logger = Mock()
+        monkeypatch.setattr(homeassistant_module, "logger", mock_logger)
+
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+        adapter.measurement.update_value.assert_not_awaited()
+        mock_logger.error.assert_called_once()
+        assert "sensor.synthetic" in mock_logger.error.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        ("state", "expected"), [("0", 0.0), ("12.5", 12.5), (" 3 ", 3.0), ("", None)]
+    )
+    def test_read_measurement_value(self, state, expected) -> None:
+        adapter = self._adapter("load_emr_entity_ids", state)
+
+        value = HomeAssistantAdapter._read_measurement_value(
+            cast(HomeAssistantAdapter, adapter), "sensor.synthetic"
+        )
+        assert value == expected
+
+
+class _ConfigEntityHarness:
+    """Run the configuration sync of the adapter against a real EOS configuration."""
+
+    _update_data = HomeAssistantAdapter._update_data
+    _convert_entity_state = HomeAssistantAdapter._convert_entity_state
+
+    def __init__(self, config, states: dict[str, str]) -> None:
+        self.config = config
+        self.ems = SimpleNamespace(
+            stage=lambda: EnergyManagementStage.DATA_ACQUISITION,
+            observation_datetime=object(),
+        )
+        self.get_entity_state = lambda entity_id: states[entity_id]
+
+
+class TestHomeAssistantConfigEntityIds:
+    @pytest.fixture(autouse=True)
+    def cec_databases(self):
+        """This adapter test needs no CEC reference-device data."""
+        yield None
+
+    @pytest.fixture
+    def config(self, config_eos):
+        config_eos.merge_settings_from_dict(
+            {
+                "devices": {
+                    "batteries": {
+                        "battery1": {
+                            "device_id": "battery1",
+                            "profile_adjustment": {"nominal_capacity_wh": 8000},
+                            "min_soc_percentage": 10,
+                        }
+                    }
+                }
+            }
+        )
+        return config_eos
+
+    async def _sync(self, config, entity_ids: dict[str, str], states: dict[str, str]) -> None:
+        config.adapter.homeassistant.config_entity_ids = entity_ids
+        adapter = _ConfigEntityHarness(config, states)
+        await HomeAssistantAdapter._update_data(cast(HomeAssistantAdapter, adapter))
+
+    @pytest.mark.asyncio
+    async def test_sets_value_by_device_id(self, config) -> None:
+        await self._sync(
+            config,
+            {"devices/batteries/battery1/profile_adjustment/nominal_capacity_wh": "sensor.capacity"},
+            {"sensor.capacity": "12000"},
+        )
+        assert config.devices.batteries["battery1"].profile_adjustment.nominal_capacity_wh == 12000
+
+    @pytest.mark.asyncio
+    async def test_applies_zero(self, config) -> None:
+        """0 is a value, not a missing state."""
+        await self._sync(
+            config,
+            {"devices/batteries/battery1/min_soc_percentage": "sensor.min_soc"},
+            {"sensor.min_soc": "0"},
+        )
+        assert config.devices.batteries["battery1"].min_soc_percentage == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["unavailable", "unknown"])
+    async def test_keeps_value_of_unavailable_entity(self, config, state) -> None:
+        await self._sync(
+            config,
+            {"devices/batteries/battery1/profile_adjustment/nominal_capacity_wh": "sensor.capacity"},
+            {"sensor.capacity": state},
+        )
+        assert config.devices.batteries["battery1"].profile_adjustment.nominal_capacity_wh == 8000
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "config_key",
+        [
+            "devices/batteries/0/profile_adjustment/nominal_capacity_wh",
+            "devices/batteries/battery2/profile_adjustment/nominal_capacity_wh",
+            "devices/batteries/battery1/no_such_setting",
+        ],
+    )
+    async def test_does_not_add_unknown_setting(self, config, config_key, monkeypatch) -> None:
+        """A path that names no existing setting must not add a device."""
+        mock_logger = Mock()
+        monkeypatch.setattr(homeassistant_module, "logger", mock_logger)
+
+        await self._sync(config, {config_key: "sensor.capacity"}, {"sensor.capacity": "12000"})
+
+        assert list(config.devices.batteries) == ["battery1"]
+        assert config.devices.batteries["battery1"].profile_adjustment.nominal_capacity_wh == 8000
+        mock_logger.error.assert_called_once()
+        assert config_key in mock_logger.error.call_args.args[0]

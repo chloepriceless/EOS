@@ -1,9 +1,22 @@
 # Akkudoktor-EOS
 
-**Version**: `v0.3.0.dev2604141105859917`
+**Version**: `v0.4.0.dev2612142138498925`
 
 <!-- pyml disable line-length -->
 **Description**: This project provides a comprehensive solution for simulating and optimizing an energy system based on renewable energy sources. With a focus on photovoltaic (PV) systems, battery storage (batteries), load management (consumer requirements), heat pumps, electric vehicles, and consideration of electricity price data, this system enables forecasting and optimization of energy flow and costs over a specified period.
+
+## Currency Information
+
+All monetary values in this API are expressed in the locally configured currency of the EOS installation. The system is designed to work with any currency (e.g., EUR, SEK, CHF, USD, GBP, etc.). Each installation uses a single, consistent currency throughout all endpoints and responses.
+
+Values are given in whole currency units, not in hundredth subunits: a value of `0.0003` in an installation configured for Euro means 0.0003 EUR/Wh (i.e. 0.30 EUR/kWh), never cents. The same applies to all totals (e.g. `total_costs` of `1.5` = 1.50 EUR).
+
+Field names containing cost, price, revenue, tariff, or similar monetary terms (e.g., `total_costs`, `electricity_price_per_wh`, `revenue_per_hour`) represent amounts in the configured currency, without explicit currency designation in the field name to maintain currency-neutrality.
+
+## Deprecated Field Names
+
+The compatibility optimization API accepts both English and historically German fields. For backward compatibility the old German field names (e.g. `gesamtlast`, `pv_prognose_wh`, `Gesamtbilanz_Euro`) are still accepted on input and are emitted in responses alongside the English names, marked as deprecated in the schema. They will be removed in a future release — new clients should use the English field names only.
+
 <!-- pyml enable line-length -->
 
 **Base URL**: `No base URL provided.`
@@ -25,9 +38,12 @@ Deprecated: Total Load Prediction with adjustment.
 
 Endpoint to handle total load prediction adjusted by latest measured data.
 
-Total load prediction starts at 00.00.00 today and is provided for 48 hours.
-If no prediction values are available the missing ones at the start of the series are
-filled with the first available prediction value.
+Total load prediction starts at 00.00.00 today and is provided for 48 hours
+in 1-hour intervals. If no prediction values are available the missing ones
+at the start of the series are filled with the first available prediction value.
+
+The forecast is calculated from the request alone. It does not change the configuration or
+the load forecast EOS plans with. `hours` is accepted, but not used.
 
 Note:
     Use '/v1/prediction/list?key=loadforecast_power_w' instead.
@@ -69,9 +85,9 @@ Deprecated: Total Load Prediction.
 
 Endpoint to handle total load prediction.
 
-Total load prediction starts at 00.00.00 today and is provided for 48 hours.
-If no prediction values are available the missing ones at the start of the series are
-filled with the first available prediction value.
+Total load prediction starts at 00.00.00 today and is provided for 48 hours
+in 1-hour intervals. If no prediction values are available the missing ones
+at the start of the series are filled with the first available prediction value.
 
 Args:
     year_energy (float): Yearly energy consumption in Wh.
@@ -108,26 +124,24 @@ Fastapi Optimize
 <!-- pyml disable line-length -->
 ```python
 """
-Deprecated: Optimize.
+Plan with hourly forecasts and devices for this request only.
 
-Endpoint to handle optimization.
-
-Note:
-    Use automatic optimization instead.
+For new integrations use /v1/energy-management/run with devices in the configuration.
+The historical genome, number of generations and display temperatures have no effect.
 """
 ```
 <!-- pyml enable line-length -->
 
 **Parameters**:
 
-- `start_hour` (query, optional): Defaults to current hour of the day.
+- `start_hour` (query, optional): Defaults to the current local hour.
 
-- `ngen` (query, optional): Number of indivuals to generate for genetic algorithm.
+- `ngen` (query, optional): Accepted for compatibility.
 
 **Request Body**:
 
 - `application/json`: {
-  "$ref": "#/components/schemas/GeneticOptimizationParameters"
+  "$ref": "#/components/schemas/HourlyOptimizationRequest"
 }
 
 **Responses**:
@@ -153,9 +167,9 @@ Deprecated: PV Forecast Prediction.
 
 Endpoint to handle PV forecast prediction.
 
-PVForecast starts at 00.00.00 today and is provided for 48 hours.
-If no forecast values are available the missing ones at the start of the series are
-filled with the first available forecast value.
+PVForecast starts at 00.00.00 today and is provided for 48 hours
+in 1-hour intervals. If no forecast values are available the missing ones
+at the start of the series are filled with the first available forecast value.
 
 Note:
     Set PVForecastAkkudoktor as provider, then update data with
@@ -184,11 +198,11 @@ Fastapi Strompreis
 <!-- pyml disable line-length -->
 ```python
 """
-Deprecated: Electricity Market Price Prediction per Wh (€/Wh).
+Deprecated: Electricity Market Price Prediction per Wh [amount/Wh].
 
-Electricity prices start at 00.00.00 today and are provided for 48 hours.
-If no prices are available the missing ones at the start of the series are
-filled with the first available price.
+Electricity prices start at 00.00.00 today and are provided for 48 hours
+in 1-hour intervals. If no prices are available the missing ones at the
+start of the series are filled with the first available price.
 
 Note:
     Electricity price charges are added.
@@ -338,6 +352,31 @@ Returns:
 
 ---
 
+## POST /v1/admin/database/save
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_admin_database_save_post_v1_admin_database_save_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_admin_database_save_post_v1_admin_database_save_post)
+<!-- pyml enable line-length -->
+
+Fastapi Admin Database Save Post
+
+<!-- pyml disable line-length -->
+```python
+"""
+Save in memory data to database.
+
+Returns:
+    data (dict): The database stats after saving the records.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
 ## GET /v1/admin/database/stats
 
 <!-- pyml disable line-length -->
@@ -445,7 +484,7 @@ Fastapi Config Get
 <!-- pyml disable line-length -->
 ```python
 """
-Get the current configuration.
+Get the current configuration with credentials masked as ``***``.
 
 Returns:
     configuration (ConfigEOS): The current configuration.
@@ -474,7 +513,7 @@ Update the current config with the provided settings.
 
 Note that for any setting value that is None or unset, the configuration will fall back to
 values from other sources such as environment variables, the EOS configuration file, or default
-values.
+values. Writing back a masked credential preserves its current value and source.
 
 Args:
     settings (SettingsEOS): The settings to write into the current settings.
@@ -616,7 +655,7 @@ Fastapi Config Get Key
 <!-- pyml disable line-length -->
 ```python
 """
-Get the value of a nested key or index in the config model.
+Get the value of a nested key or index with credentials masked as ``***``.
 
 Args:
     path (str): The nested path to the key (e.g., "general/latitude" or "optimize/nested_list/0").
@@ -709,6 +748,97 @@ Get the latest solution of the optimization.
 
 ---
 
+## GET /v1/energy-management/optimization/solution/GENETIC
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_optimization_solution_genetic_get_v1_energy-management_optimization_solution_genetic_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_optimization_solution_genetic_get_v1_energy-management_optimization_solution_genetic_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Optimization Solution Genetic Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Read the published plan using GENETIC's slot-based wire format.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/energy-management/optimization/solution/GENETIC/pdf
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_optimization_solution_genetic_pdf_get_v1_energy-management_optimization_solution_genetic_pdf_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_optimization_solution_genetic_pdf_get_v1_energy-management_optimization_solution_genetic_pdf_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Optimization Solution Genetic Pdf Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get the latest configuration-based OHMRAKEL42 report at the historical PDF URL.
+
+Fetch the plan at GET /v1/energy-management/plan and the result series at
+GET /v1/energy-management/optimization/solution when migrating.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/energy-management/optimization/solution/GENETIC0
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_optimization_solution_genetic0_get_v1_energy-management_optimization_solution_genetic0_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_optimization_solution_genetic0_get_v1_energy-management_optimization_solution_genetic0_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Optimization Solution Genetic0 Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Read the latest successful run using GENETIC0's hourly wire format.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/energy-management/optimization/solution/OHMRAKEL42
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_optimization_solution_algorithm_get_v1_energy-management_optimization_solution_ohmrakel42_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_optimization_solution_algorithm_get_v1_energy-management_optimization_solution_ohmrakel42_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Optimization Solution Algorithm Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get the latest native OHMRAKEL42 solution.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
 ## GET /v1/energy-management/plan
 
 <!-- pyml disable line-length -->
@@ -721,6 +851,68 @@ Fastapi Energy Management Plan Get
 ```python
 """
 Get the latest energy management plan.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## POST /v1/energy-management/run
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_run_post_v1_energy-management_run_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_run_post_v1_energy-management_run_post)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Run Post
+
+<!-- pyml disable line-length -->
+```python
+"""
+Run the energy management with the stored configuration and return the plan.
+
+The body may carry runtime values (state of charge, forecast series, vehicle plug-in
+times, blocks of heat sources, reported absences) and changed_devices. Those devices
+are planned first, starting from the last plan. Everything else comes from the
+configuration. Query parameters are rejected.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/EnergyManagementRunRequest"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/energy-management/thermal-plan
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_energy_management_thermal_plan_get_v1_energy-management_thermal-plan_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_energy_management_thermal_plan_get_v1_energy-management_thermal-plan_get)
+<!-- pyml enable line-length -->
+
+Fastapi Energy Management Thermal Plan Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get the latest thermal plans, one per heat source with a zone.
+
+Each plan holds the room temperature target and limits per slot. The planned heat and
+electric power are forecast columns of the optimization solution
+(`<source id>_planned_heat_w`, `<source id>_planned_electric_w`), not set points.
+The list is empty when the latest run planned no heat source.
 """
 ```
 <!-- pyml enable line-length -->
@@ -773,10 +965,11 @@ Args:
     limit (int): Maximum number of entries to return.
     level (Optional[str]): Filter logs by severity level (e.g., DEBUG, INFO).
     contains (Optional[str]): Return only logs that include this string in the message.
-    regex (Optional[str]): Return logs that match this regular expression in the message.
     from_time (Optional[str]): ISO 8601 timestamp to filter logs not older than this.
+        Without a UTC offset, the time is in the location's time zone (UTC without location).
     to_time (Optional[str]): ISO 8601 timestamp to filter logs not newer than this.
-    tail (bool): If True, fetch the most recent log entries (like `tail`).
+        Without a UTC offset, the time is in the location's time zone (UTC without location).
+    tail (bool): If True, fetch the most recent matching entries (like `tail`).
 
 Returns:
     JSONResponse: A JSON list of log entries.
@@ -792,13 +985,49 @@ Returns:
 
 - `contains` (query, optional): Filter logs containing this substring.
 
-- `regex` (query, optional): Filter logs by matching regex in message.
+- `from_time` (query, optional): Start time (ISO 8601). Without UTC offset: location's time zone.
 
-- `from_time` (query, optional): Start time (ISO format) for filtering logs.
+- `to_time` (query, optional): End time (ISO 8601). Without UTC offset: location's time zone.
 
-- `to_time` (query, optional): End time (ISO format) for filtering logs.
+- `tail` (query, optional): If True, returns the most recent matching entries (tail mode).
 
-- `tail` (query, optional): If True, returns the most recent lines (tail mode).
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## POST /v1/measurement/battery-capacity/{battery_id}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/post_battery_capacity_v1_measurement_battery-capacity__battery_id__post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/post_battery_capacity_v1_measurement_battery-capacity__battery_id__post)
+<!-- pyml enable line-length -->
+
+Post Battery Capacity
+
+<!-- pyml disable line-length -->
+```python
+"""
+Estimate capacity from independent SoC anchors and configured DC power.
+
+store_estimate writes the separate capacity_estimate config field in memory.
+Persistence follows the regular EOS configuration save mechanism.
+The active capacity_wh and raw measurements are never changed here.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `battery_id` (path, required): No description provided.
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/BatteryCapacityRequest"
+}
 
 **Responses**:
 
@@ -868,6 +1097,72 @@ Merge the measurement data given as dataframe into EOS measurements.
 
 ---
 
+## GET /v1/measurement/energy
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_energy_v1_measurement_energy_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_energy_v1_measurement_energy_get)
+<!-- pyml enable line-length -->
+
+Get Energy
+
+<!-- pyml disable line-length -->
+```python
+"""
+Energy in Wh, with temporal coverage and quality; no missing-to-zero filling.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `key` (query, required): No description provided.
+
+- `start` (query, required): No description provided.
+
+- `end` (query, required): No description provided.
+
+- `interval_seconds` (query, optional): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/measurement/household
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_household_v1_measurement_household_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_household_v1_measurement_household_get)
+<!-- pyml enable line-length -->
+
+Get Household
+
+<!-- pyml disable line-length -->
+```python
+"""
+Site, household without EV, and base without separately measured devices.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `start` (query, required): No description provided.
+
+- `end` (query, required): No description provided.
+
+- `interval_seconds` (query, optional): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
 ## GET /v1/measurement/keys
 
 <!-- pyml disable line-length -->
@@ -876,9 +1171,116 @@ Merge the measurement data given as dataframe into EOS measurements.
 
 Fastapi Measurement Keys Get
 
+<!-- pyml disable line-length -->
+```python
+"""
+Get a list of available measurement keys.
+"""
+```
+<!-- pyml enable line-length -->
+
 **Responses**:
 
 - **200**: Successful Response
+
+---
+
+## DELETE /v1/measurement/range
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_measurement_range_delete_v1_measurement_range_delete), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_measurement_range_delete_v1_measurement_range_delete)
+<!-- pyml enable line-length -->
+
+Fastapi Measurement Range Delete
+
+<!-- pyml disable line-length -->
+```python
+"""
+Delete measurement values for a key within a datetime range.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `key` (query, required): Measurement key.
+
+- `start_datetime` (query, optional): Start datetime.
+
+- `end_datetime` (query, optional): End datetime.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/measurement/samples
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_samples_v1_measurement_samples_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_samples_v1_measurement_samples_get)
+<!-- pyml enable line-length -->
+
+Get Samples
+
+<!-- pyml disable line-length -->
+```python
+"""
+Read raw samples including quality, in a bounded half-open range.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `key` (query, required): No description provided.
+
+- `start` (query, required): No description provided.
+
+- `end` (query, required): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## PUT /v1/measurement/samples
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/put_samples_v1_measurement_samples_put), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/put_samples_v1_measurement_samples_put)
+<!-- pyml enable line-length -->
+
+Put Samples
+
+<!-- pyml disable line-length -->
+```python
+"""
+Upsert raw values and their quality; legacy value/series payloads remain valid.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "type": "array",
+  "items": {
+    "$ref": "#/components/schemas/MeasurementSample"
+  },
+  "maxItems": 10000,
+  "title": "Samples"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
 
 ---
 
@@ -893,7 +1295,73 @@ Fastapi Measurement Series Get
 <!-- pyml disable line-length -->
 ```python
 """
-Get the measurements of given key as series.
+Get measurements for given key within given date range as series.
+
+Args:
+    key (str): Measurement key
+    start_datetime (Optional[str]): Starting datetime (inclusive).
+        Defaults to datetime of first measurement.
+    end_datetime (Optional[str]: Ending datetime (exclusive).
+        Defaults to datetime after latest measurement.
+    interval (Optional[str]): Time duration for each interval.
+        Defaults to 1 hour.
+    fill_method (str): Method to handle missing values during resampling.
+
+        - 'linear': Linearly interpolate missing values (for numeric data only).
+        - 'time': Interpolate missing values (for numeric data only).
+        - 'ffill': Forward fill missing values.
+        - 'bfill': Backward fill missing values.
+        - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+    resample_method (str):
+        Method used to aggregate values within a resampling interval.
+
+        - "first": Use the first value in each interval.
+        - "mean": Compute the arithmetic mean of all samples in each interval.
+        - "interval_mean": Compute the time-weighted mean assuming each
+            value remains valid until the next timestamp (piecewise-constant
+            signal).
+
+    dropna: (bool): Whether to drop NAN/ None values before processing.
+        Defaults to True.
+    boundary (Literal["strict", "context"]): resampling boundary
+        "strict"  → only values inside [start, end)
+        "context" → include one value before and after for proper resampling
+    align_to_interval (bool): When True, snap the resample origin to the nearest
+        UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+        that bucket timestamps always fall on wall-clock-round times regardless of
+        when ``start_datetime`` falls:
+
+        - 15-minute interval → buckets on :00, :15, :30, :45
+        - 1-hour interval    → buckets on the hour
+
+        When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+        no start is given), preserving the existing behaviour where buckets are
+        aligned to the query window rather than the clock.
+
+        Set to True when storing compacted records back to the database so that the
+        resulting timestamps are predictable and human-readable.  Leave False for
+        forecast or reporting queries where alignment to the exact query window is
+        more important than clock-round boundaries.
+    processing (SeriesProcessing):
+        Processing mode for the returned series.
+
+        - ``SeriesProcessing.RESAMPLED``: Return a processed series.
+            Measurements are first filtered by ``start_datetime``,
+            ``end_datetime``, and ``dropna``, then resampled according to
+            ``interval`` and ``resample_method``, and finally missing values
+            are filled using ``fill_method``.
+        - ``SeriesProcessing.RAW``: Return the original measurement series.
+            Measurements are filtered by ``start_datetime``,
+            ``end_datetime``, and ``dropna`` only. No resampling or filling is
+            performed, and ``interval``, ``fill_method``,
+            ``resample_method``, ``boundary``, and
+            ``align_to_interval`` are ignored.
+
+        Defaults to ``SeriesProcessing.RAW``.
+
+Returns:
+    Series
 """
 ```
 <!-- pyml enable line-length -->
@@ -901,6 +1369,24 @@ Get the measurements of given key as series.
 **Parameters**:
 
 - `key` (query, required): Measurement key.
+
+- `start_datetime` (query, optional): Starting datetime (inclusive).
+
+- `end_datetime` (query, optional): Ending datetime (exclusive).
+
+- `interval` (query, optional): Time duration for each interval. Defaults to 1 hour.
+
+- `fill_method` (query, optional): Method to handle missing values during resampling.
+
+- `resample_method` (query, optional): Method used to aggregate values within a resampling interval.
+
+- `dropna` (query, optional): Drop NAN/ None values before processing.
+
+- `boundary` (query, optional): Resampling boundary mode.
+
+- `align_to_interval` (query, optional): Snap resample origin to the nearest UTC epoch-aligned boundary of interval.
+
+- `processing` (query, optional): Processing mode. 'raw' returns original measurement data without resampling or filling.
 
 **Responses**:
 
@@ -976,6 +1462,40 @@ Merge the measurement of given key and value into EOS measurements at given date
 
 ---
 
+## POST /v1/optimize
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_optimize_config_v1_optimize_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_optimize_config_v1_optimize_post)
+<!-- pyml enable line-length -->
+
+Fastapi Optimize Config
+
+<!-- pyml disable line-length -->
+```python
+"""
+Optimize with OHMRAKEL42 using configured devices and optional observations.
+
+Forecast arrays start at local midnight and contain Wh per configured slot. Prices
+are currency per Wh. Query overrides are rejected. The compatibility response keeps the
+historical on/off discharge contract, so this run plans only on/off discharge.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/ConfigOptimizationRequest"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
 ## GET /v1/prediction/dataframe
 
 <!-- pyml disable line-length -->
@@ -987,15 +1507,54 @@ Fastapi Prediction Dataframe Get
 <!-- pyml disable line-length -->
 ```python
 """
-Get prediction for given key within given date range as series.
+Get prediction for given keys within given date range as dataframe.
 
 Args:
-    key (str): Prediction key
+    key (list[str]): Prediction keys
     start_datetime (Optional[str]): Starting datetime (inclusive).
         Defaults to start datetime of latest prediction.
     end_datetime (Optional[str]: Ending datetime (exclusive).
+        Defaults to end datetime of latest prediction.
+    interval (Optional[str]): Time duration for each interval.
+        Defaults to 1 hour.
+    fill_method (str): Method to handle missing values during resampling.
 
-Defaults to end datetime of latest prediction.
+        - 'linear': Linearly interpolate missing values (for numeric data only).
+        - 'time': Interpolate missing values (for numeric data only).
+        - 'ffill': Forward fill missing values.
+        - 'bfill': Backward fill missing values.
+        - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+    resample_method (str):
+        Method used to aggregate values within a resampling interval.
+
+        - "first": Use the first value in each interval.
+        - "mean": Compute the arithmetic mean of all samples in each interval.
+        - "interval_mean": Compute the time-weighted mean assuming each
+            value remains valid until the next timestamp (piecewise-constant
+            signal).
+
+    dropna: (bool): Whether to drop NAN/ None values before processing.
+        Defaults to True.
+    boundary (Literal["strict", "context"]): resampling boundary
+        "strict"  → only values inside [start, end)
+        "context" → include one value before and after for proper resampling
+    align_to_interval (bool): When True, snap the resample origin to the nearest
+        UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+        that bucket timestamps always fall on wall-clock-round times regardless of
+        when ``start_datetime`` falls:
+
+        - 15-minute interval → buckets on :00, :15, :30, :45
+        - 1-hour interval    → buckets on the hour
+
+        When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+        no start is given), preserving the existing behaviour where buckets are
+        aligned to the query window rather than the clock.
+
+        Set to True when storing compacted records back to the database so that the
+        resulting timestamps are predictable and human-readable.  Leave False for
+        forecast or reporting queries where alignment to the exact query window is
+        more important than clock-round boundaries.
 """
 ```
 <!-- pyml enable line-length -->
@@ -1009,6 +1568,16 @@ Defaults to end datetime of latest prediction.
 - `end_datetime` (query, optional): Ending datetime (exclusive).
 
 - `interval` (query, optional): Time duration for each interval. Defaults to 1 hour.
+
+- `fill_method` (query, optional): Method to handle missing values during resampling.
+
+- `resample_method` (query, optional): Method used to aggregate values within a resampling interval.
+
+- `dropna` (query, optional): Drop NAN/ None values before processing.
+
+- `boundary` (query, optional): Resampling boundary mode.
+
+- `align_to_interval` (query, optional): Snap resample origin to the nearest UTC epoch-aligned boundary of interval.
 
 **Responses**:
 
@@ -1118,6 +1687,44 @@ Args:
         Defaults to end datetime of latest prediction.
     interval (Optional[str]): Time duration for each interval.
         Defaults to 1 hour.
+    fill_method (str): Method to handle missing values during resampling.
+
+        - 'linear': Linearly interpolate missing values (for numeric data only).
+        - 'time': Interpolate missing values (for numeric data only).
+        - 'ffill': Forward fill missing values.
+        - 'bfill': Backward fill missing values.
+        - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+    resample_method (str):
+        Method used to aggregate values within a resampling interval.
+
+        - "first": Use the first value in each interval.
+        - "mean": Compute the arithmetic mean of all samples in each interval.
+        - "interval_mean": Compute the time-weighted mean assuming each
+            value remains valid until the next timestamp (piecewise-constant
+            signal).
+
+    dropna: (bool): Whether to drop NAN/ None values before processing.
+        Defaults to True.
+    boundary (Literal["strict", "context"]): resampling boundary
+        "strict"  → only values inside [start, end)
+        "context" → include one value before and after for proper resampling
+    align_to_interval (bool): When True, snap the resample origin to the nearest
+        UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+        that bucket timestamps always fall on wall-clock-round times regardless of
+        when ``start_datetime`` falls:
+
+        - 15-minute interval → buckets on :00, :15, :30, :45
+        - 1-hour interval    → buckets on the hour
+
+        When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+        no start is given), preserving the existing behaviour where buckets are
+        aligned to the query window rather than the clock.
+
+        Set to True when storing compacted records back to the database so that the
+        resulting timestamps are predictable and human-readable.  Leave False for
+        forecast or reporting queries where alignment to the exact query window is
+        more important than clock-round boundaries.
 """
 ```
 <!-- pyml enable line-length -->
@@ -1131,6 +1738,16 @@ Args:
 - `end_datetime` (query, optional): Ending datetime (exclusive).
 
 - `interval` (query, optional): Time duration for each interval. Defaults to 1 hour.
+
+- `fill_method` (query, optional): Method to handle missing values during resampling.
+
+- `resample_method` (query, optional): Method used to aggregate values within a resampling interval.
+
+- `dropna` (query, optional): Drop NAN/ None values before processing.
+
+- `boundary` (query, optional): Resampling boundary mode.
+
+- `align_to_interval` (query, optional): Snap resample origin to the nearest UTC epoch-aligned boundary of interval.
 
 **Responses**:
 
@@ -1171,6 +1788,193 @@ Args:
 
 ---
 
+## GET /v1/prediction/pv-adaptive/comparisons
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/comparisons_v1_prediction_pv-adaptive_comparisons_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/comparisons_v1_prediction_pv-adaptive_comparisons_get)
+<!-- pyml enable line-length -->
+
+Comparisons
+
+<!-- pyml disable line-length -->
+```python
+"""
+Export genuinely issued forecasts with later measured truth, issuance and lead.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `days` (query, optional): No description provided.
+
+- `limit` (query, optional): No description provided.
+
+- `since_ms` (query, optional): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/prediction/pv-adaptive/latest
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/latest_v1_prediction_pv-adaptive_latest_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/latest_v1_prediction_pv-adaptive_latest_get)
+<!-- pyml enable line-length -->
+
+Latest
+
+<!-- pyml disable line-length -->
+```python
+"""
+Latest complete output curve; validation uses the separate immutable archive.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## PUT /v1/prediction/pv-adaptive/samples
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/samples_v1_prediction_pv-adaptive_samples_put), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/samples_v1_prediction_pv-adaptive_samples_put)
+<!-- pyml enable line-length -->
+
+Samples
+
+<!-- pyml disable line-length -->
+```python
+"""
+Store original power readings in the bounded adaptive archive, without zero filling.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "items": {
+    "$ref": "#/components/schemas/MeasurementSample"
+  },
+  "type": "array",
+  "maxItems": 10000,
+  "title": "Values"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/prediction/pv-adaptive/status
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/status_v1_prediction_pv-adaptive_status_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/status_v1_prediction_pv-adaptive_status_get)
+<!-- pyml enable line-length -->
+
+Status
+
+<!-- pyml disable line-length -->
+```python
+"""
+Status contains honest cold-start counts and matched per-lead error metrics.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/prediction/pvforecast/pvlib/inverters
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_prediction_pvforecast_inverters_get_v1_prediction_pvforecast_pvlib_inverters_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_prediction_pvforecast_inverters_get_v1_prediction_pvforecast_pvlib_inverters_get)
+<!-- pyml enable line-length -->
+
+Fastapi Prediction Pvforecast Inverters Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get inverter names supported by PVForecast PVLib provider.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/prediction/pvforecast/pvlib/modules
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_prediction_pvforecast_modules_get_v1_prediction_pvforecast_pvlib_modules_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_prediction_pvforecast_modules_get_v1_prediction_pvforecast_pvlib_modules_get)
+<!-- pyml enable line-length -->
+
+Fastapi Prediction Pvforecast Modules Get
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get module names supported by PVForecast PVLib provider.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## DELETE /v1/prediction/range
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/fastapi_prediction_range_delete_v1_prediction_range_delete), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/fastapi_prediction_range_delete_v1_prediction_range_delete)
+<!-- pyml enable line-length -->
+
+Fastapi Prediction Range Delete
+
+<!-- pyml disable line-length -->
+```python
+"""
+Delete prediction values for a key within a datetime range.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `key` (query, required): Prediction key.
+
+- `start_datetime` (query, optional): Start datetime.
+
+- `end_datetime` (query, optional): End datetime.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
 ## GET /v1/prediction/series
 
 <!-- pyml disable line-length -->
@@ -1190,6 +1994,65 @@ Args:
         Defaults to start datetime of latest prediction.
     end_datetime (Optional[str]: Ending datetime (exclusive).
         Defaults to end datetime of latest prediction.
+    interval (Optional[str]): Time duration for each interval.
+        Defaults to 1 hour.
+    fill_method (str): Method to handle missing values during resampling.
+
+        - 'linear': Linearly interpolate missing values (for numeric data only).
+        - 'time': Interpolate missing values (for numeric data only).
+        - 'ffill': Forward fill missing values.
+        - 'bfill': Backward fill missing values.
+        - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+    resample_method (str):
+        Method used to aggregate values within a resampling interval.
+
+        - "first": Use the first value in each interval.
+        - "mean": Compute the arithmetic mean of all samples in each interval.
+        - "interval_mean": Compute the time-weighted mean assuming each
+            value remains valid until the next timestamp (piecewise-constant
+            signal).
+
+    dropna: (bool): Whether to drop NAN/ None values before processing.
+        Defaults to True.
+    boundary (Literal["strict", "context"]): resampling boundary
+        "strict"  → only values inside [start, end)
+        "context" → include one value before and after for proper resampling
+    align_to_interval (bool): When True, snap the resample origin to the nearest
+        UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+        that bucket timestamps always fall on wall-clock-round times regardless of
+        when ``start_datetime`` falls:
+
+        - 15-minute interval → buckets on :00, :15, :30, :45
+        - 1-hour interval    → buckets on the hour
+
+        When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+        no start is given), preserving the existing behaviour where buckets are
+        aligned to the query window rather than the clock.
+
+        Set to True when storing compacted records back to the database so that the
+        resulting timestamps are predictable and human-readable.  Leave False for
+        forecast or reporting queries where alignment to the exact query window is
+        more important than clock-round boundaries.
+    processing (SeriesProcessing):
+        Processing mode for the returned series.
+
+        - ``SeriesProcessing.RESAMPLED``: Return a processed series.
+            Measurements are first filtered by ``start_datetime``,
+            ``end_datetime``, and ``dropna``, then resampled according to
+            ``interval`` and ``resample_method``, and finally missing values
+            are filled using ``fill_method``.
+        - ``SeriesProcessing.RAW``: Return the original measurement series.
+            Measurements are filtered by ``start_datetime``,
+            ``end_datetime``, and ``dropna`` only. No resampling or filling is
+            performed, and ``interval``, ``fill_method``,
+            ``resample_method``, ``boundary``, and
+            ``align_to_interval`` are ignored.
+
+        Defaults to ``SeriesProcessing.RAW``.
+
+Returns:
+    Array
 """
 ```
 <!-- pyml enable line-length -->
@@ -1201,6 +2064,20 @@ Args:
 - `start_datetime` (query, optional): Starting datetime (inclusive).
 
 - `end_datetime` (query, optional): Ending datetime (exclusive).
+
+- `interval` (query, optional): Time duration for each interval. Defaults to 1 hour.
+
+- `fill_method` (query, optional): Method to handle missing values during resampling.
+
+- `resample_method` (query, optional): Method used to aggregate values within a resampling interval.
+
+- `dropna` (query, optional): Drop NAN/ None values before processing.
+
+- `boundary` (query, optional): Resampling boundary mode.
+
+- `align_to_interval` (query, optional): Snap resample origin to the nearest UTC epoch-aligned boundary of interval.
+
+- `processing` (query, optional): Processing mode. 'raw' returns original measurement data without resampling or filling.
 
 **Responses**:
 
@@ -1228,6 +2105,8 @@ Args:
         Defaults to False.
     force_enable: Update data even if provider is disabled.
         Defaults to False.
+
+All providers are updated. The status is 503 if an enabled one failed.
 """
 ```
 <!-- pyml enable line-length -->
@@ -1265,6 +2144,8 @@ Args:
         Defaults to False.
     force_enable: Update data even if provider is disabled.
         Defaults to False.
+
+Other providers and the adapters are not updated. The status is 503 if the provider failed.
 """
 ```
 <!-- pyml enable line-length -->
@@ -1276,6 +2157,189 @@ Args:
 - `force_update` (query, optional): No description provided.
 
 - `force_enable` (query, optional): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/profile
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_profile_kinds_v1_profile_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_profile_kinds_v1_profile_get)
+<!-- pyml enable line-length -->
+
+Get Profile Kinds
+
+<!-- pyml disable line-length -->
+```python
+"""
+Return the registered profile kinds.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## GET /v1/profile/{kind}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_profiles_v1_profile__kind__get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_profiles_v1_profile__kind__get)
+<!-- pyml enable line-length -->
+
+Get Profiles
+
+<!-- pyml disable line-length -->
+```python
+"""
+Return the profiles of a kind, from the user and the packaged data directory.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `kind` (path, required): Profile kind, e.g. 'battery'.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/profile/{kind}/schema
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_profile_schema_v1_profile__kind__schema_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_profile_schema_v1_profile__kind__schema_get)
+<!-- pyml enable line-length -->
+
+Get Profile Schema
+
+<!-- pyml disable line-length -->
+```python
+"""
+Return the JSON schema of the profile documents of a kind.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `kind` (path, required): Profile kind, e.g. 'battery'.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## DELETE /v1/profile/{kind}/{name}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/delete_profile_v1_profile__kind___name__delete), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/delete_profile_v1_profile__kind___name__delete)
+<!-- pyml enable line-length -->
+
+Delete Profile
+
+<!-- pyml disable line-length -->
+```python
+"""
+Delete a user profile.
+
+Returns the profile that applies now (the packaged one of the same name),
+or null if there is none. A profile that a configured device uses can only
+be deleted if a packaged profile of the same name applies afterwards.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `kind` (path, required): Profile kind, e.g. 'battery'.
+
+- `name` (path, required): Profile name without '.json', e.g. 'generic-lfp' (letters, digits, '.', '_', '-').
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/profile/{kind}/{name}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_profile_v1_profile__kind___name__get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_profile_v1_profile__kind___name__get)
+<!-- pyml enable line-length -->
+
+Get Profile
+
+<!-- pyml disable line-length -->
+```python
+"""
+Return the document of a profile (user profile first, then packaged).
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `kind` (path, required): Profile kind, e.g. 'battery'.
+
+- `name` (path, required): Profile name without '.json', e.g. 'generic-lfp' (letters, digits, '.', '_', '-').
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## PUT /v1/profile/{kind}/{name}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/put_profile_v1_profile__kind___name__put), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/put_profile_v1_profile__kind___name__put)
+<!-- pyml enable line-length -->
+
+Put Profile
+
+<!-- pyml disable line-length -->
+```python
+"""
+Validate a profile document and save it to the user data directory.
+
+Returns the saved (validated, defaults filled in) document.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `kind` (path, required): Profile kind, e.g. 'battery'.
+
+- `name` (path, required): Profile name without '.json', e.g. 'generic-lfp' (letters, digits, '.', '_', '-').
+
+**Request Body**:
+
+- `application/json`: {
+  "type": "object",
+  "additionalProperties": true,
+  "description": "The profile document.",
+  "title": "Document"
+}
 
 **Responses**:
 
@@ -1346,7 +2410,7 @@ Return:
 **Request Body**:
 
 - `application/json`: {
-  "anyOf": [
+  "oneOf": [
     {
       "$ref": "#/components/schemas/PowerMeasurement"
     },
@@ -1375,8 +2439,158 @@ Return:
       "$ref": "#/components/schemas/DDBCActuatorStatus"
     }
   ],
+  "discriminator": {
+    "propertyName": "type",
+    "mapping": {
+      "PowerMeasurement": "#/components/schemas/PowerMeasurement",
+      "EnergyMeasurement": "#/components/schemas/EnergyMeasurement",
+      "PPBCPowerProfileStatus": "#/components/schemas/PPBCPowerProfileStatus",
+      "OMBCStatus": "#/components/schemas/OMBCStatus",
+      "FRBCActuatorStatus": "#/components/schemas/FRBCActuatorStatus",
+      "FRBCEnergyStatus": "#/components/schemas/FRBCEnergyStatus",
+      "FRBCStorageStatus": "#/components/schemas/FRBCStorageStatus",
+      "FRBCTimerStatus": "#/components/schemas/FRBCTimerStatus",
+      "DDBCActuatorStatus": "#/components/schemas/DDBCActuatorStatus"
+    }
+  },
   "description": "Resource Status.",
   "title": "Status"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## GET /v1/thermal/absences
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/get_absences_v1_thermal_absences_get), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/get_absences_v1_thermal_absences_get)
+<!-- pyml enable line-length -->
+
+Get Absences
+
+<!-- pyml disable line-length -->
+```python
+"""
+Stored absences with the running and the next one.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## POST /v1/thermal/absences
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/post_absence_v1_thermal_absences_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/post_absence_v1_thermal_absences_post)
+<!-- pyml enable line-length -->
+
+Post Absence
+
+<!-- pyml disable line-length -->
+```python
+"""
+Report a new absence (``start`` defaults to now, ``end`` None = until back home).
+"""
+```
+<!-- pyml enable line-length -->
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/AbsenceInput"
+}
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## POST /v1/thermal/absences/back
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/post_back_v1_thermal_absences_back_post), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/post_back_v1_thermal_absences_back_post)
+<!-- pyml enable line-length -->
+
+Post Back
+
+<!-- pyml disable line-length -->
+```python
+"""
+Back home: end every running absence now (kept for learning).
+"""
+```
+<!-- pyml enable line-length -->
+
+**Responses**:
+
+- **200**: Successful Response
+
+---
+
+## DELETE /v1/thermal/absences/{ident}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/delete_absence_v1_thermal_absences__ident__delete), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/delete_absence_v1_thermal_absences__ident__delete)
+<!-- pyml enable line-length -->
+
+Delete Absence
+
+<!-- pyml disable line-length -->
+```python
+"""
+Revoke an absence (a running one ends now, a future one is removed).
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `ident` (path, required): No description provided.
+
+**Responses**:
+
+- **200**: Successful Response
+
+- **422**: Validation Error
+
+---
+
+## PUT /v1/thermal/absences/{ident}
+
+<!-- pyml disable line-length -->
+**Links**: [local](http://localhost:8503/docs#/default/put_absence_v1_thermal_absences__ident__put), [eos](https://petstore3.swagger.io/?url=https://raw.githubusercontent.com/Akkudoktor-EOS/EOS/refs/heads/main/openapi.json#/default/put_absence_v1_thermal_absences__ident__put)
+<!-- pyml enable line-length -->
+
+Put Absence
+
+<!-- pyml disable line-length -->
+```python
+"""
+Create or replace the absence with this id.
+"""
+```
+<!-- pyml enable line-length -->
+
+**Parameters**:
+
+- `ident` (path, required): No description provided.
+
+**Request Body**:
+
+- `application/json`: {
+  "$ref": "#/components/schemas/AbsenceInput"
 }
 
 **Responses**:
@@ -1394,6 +2608,17 @@ Return:
 <!-- pyml enable line-length -->
 
 Get Pdf
+
+<!-- pyml disable line-length -->
+```python
+"""
+Get the report for the latest hourly compatibility request.
+
+The POST /optimize response includes the controls and series. For ongoing operation,
+use the energy-management run, plan and optimization solution APIs.
+"""
+```
+<!-- pyml enable line-length -->
 
 **Responses**:
 

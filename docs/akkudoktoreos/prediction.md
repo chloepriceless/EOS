@@ -106,6 +106,8 @@ optimization. Key considerations for updates include:
 - Only predictions with a configured provider are updated.
 - Some providers may not support all generic prediction keys, leading to potential gaps
   in updated predictions even after update.
+- A provider that fails to update does not stop the update: the other providers are still
+  updated, and the failure is reported after all providers were updated.
 
 ## Accessing Predictions
 
@@ -121,12 +123,111 @@ If no keys are displayed, or if the ones you need are missing, it indicates that
 lacks the necessary prediction provider settings. You can configure prediction providers by using
 the **PUT** `/v1/config` endpoint. You may save your configuration to the EOS configuration file.
 
+## Electricity Fee Prediction
+
+Prediction keys:
+
+- `elecfee_consumption_amt_wh`: Total fixed fee for consumed energy per Wh (amount/Wh),
+  accumulating all fixed per-Wh fees payable on consumed energy - such as network charge,
+  concession fee, and electricity charge - into a single amount.
+- `elecfee_consumption_amt_kwh`: Total fixed fee for consumed energy per kWh (amount/kWh),
+  calculated from `elecfee_consumption_amt_wh`.
+- `elecfee_consumption_percent_amt`: Total fixed surcharge on consumed energy, given as a
+  percentage of the monetary amount already charged for that energy (%), accumulating all
+  percentage-based surcharges - such as VAT - into a single percentage. Applied after
+  `elecfee_consumption_amt_wh`, i.e. it is calculated on the raw price plus the per-Wh fee.
+- `elecfee_feedin_amt_wh`: Total fixed fee for feed-in energy per Wh (amount/Wh), accumulating
+  all fixed per-Wh fees payable on feed-in energy - such as network charge and concession fee -
+  into a single amount. Applied after `elecfee_feedin_percent_amt`, i.e. it is deducted from
+  the price as a flat per-Wh amount once the percentage deduction has already been applied.
+- `elecfee_feedin_amt_kwh`: Total fixed fee for feed-in energy per kWh (amount/kWh),
+  calculated from `elecfee_feedin_amt_wh`.
+- `elecfee_feedin_percent_amt`: Total fixed deduction on feed-in energy, given as a percentage
+  of the raw feed-in price (spot price) for that energy (%), accumulating all percentage-based
+  deductions - such as a marketing or balancing fee retained by the aggregator - into a single
+  percentage. Applied to the raw price before `elecfee_feedin_amt_wh` is subtracted.
+
+Configuration options:
+
+- `elecfee`: Electricity fee configuration.
+
+  - `provider`: Electricity fee provider id of provider to be used.
+
+    - `ElecFeeFixed`: Caluclates from configured time window fees.
+    - `ElecFeeImport`: Imports from a file or JSON string or by endpoint data provision.
+
+  - `elecfeefixed.consumption_amt_kwh.windows`: Time windows defining the total fixed per-kWh
+    fee for consumed energy, accumulating fees such as network charge, metering fee, and
+    concession fee into a single amount (amount/kWh).
+  - `elecfeefixed.consumption_percent_amt.windows`: Time windows defining the total fixed
+    surcharge on consumed energy, given as a percentage of the amount already charged,
+    accumulating surcharges such as VAT into a single percentage (%).
+  - `elecfeefixed.feedin_amt_kwh.windows`: Time windows defining the total fixed per-kWh fee
+    or credit for feed-in energy, accumulating fees such as network charge and metering fee
+    into a single amount (amount/kWh).
+  - `elecfeefixed.feedin_percent_amt.windows`: Time windows defining the total fixed
+    deduction on feed-in energy, given as a percentage of the raw feed-in price (spot price),
+    accumulating deductions such as a service charge into a single percentage (%).
+  - `elecfeeimport.import_file_path`: Path to the file to import electricity fee forecast data from.
+  - `elecfeeimport.import_json`: JSON string, dictionary of electricity fee forecast value lists.
+
+### ElecFeeFixed Provider
+
+The `ElecFeeFixed` provider calculates the electricity fees from the configuration
+of electricity fee time windows set up by the user.
+
+Fees may change every quarter-hour. Hourly market prices are therefore split into quarter-hours
+before the fees are applied, so `elecprice_marketprice_wh` and `feed_in_tariff_wh` have four
+values per hour. The raw prices keep the resolution of their source.
+
+### ElecFeeImport Provider
+
+The `ElecFeeImport` provider is designed to import electricity prices from:
+
+- A file or a JSON string (primarily for initialization). The data source can be given in the
+  `import_file_path` or `import_json` configuration option.
+- The **PUT** `/v1/prediction/import/ElecFeeImport` endpoint (recommended for dynamic updates).
+
+The prediction keys for the electricity fee forecast data are:
+
+- `elecfee_consumption_amt_wh`: Total fixed fee for consumed energy per Wh (amount/Wh),
+  accumulating all fixed per-Wh fees payable on consumed energy - such as network charge,
+  concession fee, and electricity charge - into a single amount.
+- `elecfee_consumption_percent_amt`: Total fixed surcharge on consumed energy, given as a
+  percentage of the monetary amount already charged for that energy (%), accumulating all
+  percentage-based surcharges - such as VAT - into a single percentage.
+- `elecfee_feedin_amt_wh`: Total fixed fee for feed-in energy per Wh (amount/Wh), accumulating
+  all fixed per-Wh fees payable on feed-in energy - such as network charge and concession fee -
+  into a single amount.
+- `elecfee_feedin_percent_amt`: Total fixed deduction on feed-in energy, given as a percentage
+  of the raw feed-in price (spot price) for that energy (%), accumulating all percentage-based
+  deductions into a single percentage.
+
+The electricity fee forecast data must be provided in one of the formats described in
+<project:#prediction-import-providers>.
+
+An external entity may update the file or JSON string whenever new prediction data becomes
+available. However, for production use or regular updates, you should prefer the **PUT** endpoint
+over file or JSON string based imports.
+
+:::{admonition} Warning
+:class: warning
+Be aware that providing dynamic values via a file and/or JSON string **alongside other value
+sources** can lead to unintended data overwrites. Moreover, after a restart, even outdated values
+from the configuration may be reloaded. To avoid these issues, use the **PUT** endpoint for live
+data and rely on file/JSON imports only for initial setup.
+:::
+
 ## Electricity Price Prediction
 
 Prediction keys:
 
-- `elecprice_marketprice_wh`: Electricity market price per Wh (€/Wh).
-- `elecprice_marketprice_kwh`: Electricity market price per kWh (€/kWh).
+- `elecprice_marketprice_raw_wh`: Raw electricity market price per Wh, always excluding fees
+  (amount/Wh).
+- `elecprice_marketprice_wh`: Electricity market price per Wh, including fees if configured
+  (amount/Wh).
+- `elecprice_marketprice_kwh`: Electricity market price per kWh (amount/kWh), calculated from
+  `elecprice_marketprice_wh`.
 
 Configuration options:
 
@@ -139,20 +240,29 @@ Configuration options:
     - `ElecPriceFixed`: Caluclates from configured time window prices.
     - `ElecPriceImport`: Imports from a file or JSON string or by endpoint data provision.
 
-  - `charges_kwh`: Electricity price charges (€/kWh).
-  - `vat_rate`: VAT rate factor applied to electricity price when charges are used (default: 1.19).
-  - `elecpricefixed.time_windows.windows`: The time windows with associated electricity prices.
+  - `elecpricefixed.elecprice_marketprice_amt_kwh.windows`: The time windows with associated
+    electricity prices.
   - `elecpriceimport.import_file_path`: Path to the file to import electricity price forecast data from.
   - `elecpriceimport.import_json`: JSON string, dictionary of electricity price forecast value lists.
   - `energycharts.bidding_zone`: Bidding zone Energy Charts shall provide price data for.
+
+Fees:
+
+- If `fees` are given by the  ElecFee prediction, the electricity fees are added to the raw market
+  price and stored in `elecprice_marketprice_wh`.
+- The resulting price is calculated as:
+  `(raw market price + elecfee_consumption_amt_wh) * (100 + elecfee_consumption_percent_amt) / 100`
+  where `elecfee_consumption_amt_wh` and `elecfee_consumption_percent_amt` are given by the
+  ElecFee prediction.
 
 ### ElecPriceAkkudoktor Provider
 
 The `ElecPriceAkkudoktor` provider retrieves electricity prices directly from **Akkudoktor.net**,
 which supplies price data for the next 24 hours. For periods beyond 24 hours, the provider generates
 prices by extrapolating historical price data combined with the most recent actual prices obtained
-from Akkudoktor.net. Electricity price charges given in the `charges_kwh` configuration
-option are added.
+from Akkudoktor.net.
+
+Fees are applied if given by the `ElecFee` prediction.
 
 ### ElecPriceEnergyCharts Provider
 
@@ -164,18 +274,19 @@ forecasting by combining real-time market data with historical price trends.
 - For periods beyond 24 hours, prices are estimated using extrapolation based on historical data
   and the latest available market values.
 
-Charges and VAT
+Fees are applied if given by the `ElecFee` prediction.
 
-- If `charges_kwh` configuration option is greater than 0, the electricity price is calculated as:
-  `(market price + charges_kwh) * vat_rate` where `vat_rate` is configurable (default: 1.19 for 19% VAT).
-- If `charges_kwh` is set to 0, the electricity price is simply: `market_price` (no VAT applied).
-
-**Note:** For the most accurate forecasts, it is recommended to set the `historic_hours` parameter to 840.
+:::{admonition} Note
+:class: note
+For the most accurate forecasts, it is recommended to set the `historic_hours` parameter to 840.
+:::
 
 ### ElecPriceFixed Provider
 
 The `ElecPriceFixed` provider calculates the day-ahead electricity market prices from the configuration
 of electricity price time windows set up by the user.
+
+Fees are applied if given by the `ElecFee` prediction.
 
 ### ElecPriceImport Provider
 
@@ -185,9 +296,11 @@ The `ElecPriceImport` provider is designed to import electricity prices from:
   `import_file_path` or `import_json` configuration option.
 - The **PUT** `/v1/prediction/import/ElecPriceImport` endpoint (recommended for dynamic updates).
 
-The prediction key for the electricity price forecast data is:
+The prediction keys for the electricity price forecast data are:
 
-- `elecprice_marketprice_wh`: Electricity market price per Wh (€/Wh).
+- `elecprice_marketprice_raw_wh`: Raw electricity market price per Wh, always excluding fees
+  (amount/Wh).
+- `elecprice_marketprice_wh`: Electricity market price per Wh, including fees if wished (amount/Wh).
 
 The electricity price forecast data must be provided in one of the formats described in
 <project:#prediction-import-providers>.
@@ -204,25 +317,220 @@ from the configuration may be reloaded. To avoid these issues, use the **PUT** e
 data and rely on file/JSON imports only for initial setup.
 :::
 
+:::{admonition} Note
+:class: note
+No fees are applied, even if given by the `ElecFee` prediction.
+:::
+
+### ElecPriceSMARD Provider
+
+The `ElecPriceSMARD` provider retrieves quarter-hourly German/Luxembourg day-ahead prices directly
+from the public SMARD chart-data endpoint. It requests the required weekly chunks only and caches
+the combined response for one hour. Missing quarter-hour slots beyond the published day-ahead
+horizon are generated with the same daily or weekly seasonal ETS forecast as the Energy-Charts
+provider.
+
+Fees are applied if given by the ElecFee prediction.
+
+The same raw SMARD series is also available as `FeedInTariffSMARD` for direct-marketing feed-in
+revenue.
+
+### ElecPriceResidualLoad Provider
+
+The `ElecPriceResidualLoad` provider builds on `ElecPriceSMARD`: published SMARD day-ahead prices
+(DE-LU), with Energy-Charts filling missing slots, are kept as they are. For the days after the
+last published day it replaces the seasonal ETS extrapolation by a model that predicts the residual
+load (load minus wind and PV) from the ECMWF weather forecast (Open-Meteo, 12 weather points) and
+turns it into a price with a monotonic price curve anchored at the known price level (days D+2 to
+D+5). Beyond D+5 and whenever the model is not available (no data yet, not trained, source error)
+the behaviour of `ElecPriceSMARD` is kept and a message is logged.
+
+The provider needs no settings of its own beyond `elecprice.smard.region` and stores its data
+(SMARD and weather cache, monthly models, error history) in the folder `elecprice_residualload`
+of the data folder. When the model supplies prices, `uncertainty.json` records its point forecast
+and the 10/25/50/75/90 % quantiles when available. The file is informational only and not used by
+the optimization.
+
+#### Updating to the new residual-load model basis
+
+The current basis is `pv_nonnegative_u3_tail_load_error_normal_anchor_v3`. It keeps the scarcity
+branch of the price curve and the recent load-error adjustment from v2. For normal hours on days
+D+2 to D+5, it now estimates the price-level offset using only normal hours with known D+1
+prices. A normal hour has a forecast residual load below the 95th percentile of the curve's
+eight-week training window. This keeps D+1 scarcity prices from shifting normal target hours.
+Target hours at or above the threshold still use the offset from all available D+1 hours.
+Anchoring requires at least 20 known D+1 hours in total. The normal-hours offset additionally
+requires at least six normal hours, otherwise it is zero.
+
+The provider keeps the existing SMARD and weather files and can reuse the existing
+`stage_a_YYYY-MM.joblib` monthly fits. The Stage A training and its inputs are unchanged.
+The worker rebuilds the error history in `error_records_<basis>.json` using completed
+past issues and starts a fresh `calibration_raw_<basis>.json` archive. The point forecast
+can run while the worker builds the history. Quantiles become available when there are
+enough matching errors. To configure calibration, supply a policy with the new
+`basis_version` in `calibration_policy_<basis>.json`. Its sample window fills with newly
+observed issues. Error histories and calibration files for earlier bases stay in their own files.
+A provider update retires the old-basis `uncertainty.json`. New sidecars carry the new
+`model_basis` at the same path.
+
+An external weekly revision fit should use the provider's new
+`elecprice_residualload/revision_<basis>` directory. Python callers can import the basis
+from `elecpriceresidualloadcore.BASIS_VERSION` and the directory name from
+`elecpricerevision.REVISION_DIRECTORY`. Read `issue-YYYY-MM-DD.json` files with the
+matching `basis_version`. The inputs are still in `raw`, `d1` and their hour grids.
+The provider records its first complete observation of the day even without usable
+weekly weights. The issue's `status` then identifies the uncorrected forecast and
+its `corrected` array contains the raw point prices.
+
+Once matching observations are available, fit on those issues and publish
+`weights-YYYY-MM-DD.json`, with the Berlin week's Monday in `week`, the existing
+`models` mapping and the matching `basis_version`. Publish the completed JSON file
+atomically. The next eligible issue can use the fit; already observed daily issues are
+immutable. The provider continues to use its uncorrected point forecast and any available
+bands while a compatible fit is missing. Keep earlier revision directories as archives for
+their corresponding bases. Train v3 weights exclusively on v3 issues.
+
+### ElecPriceTibber Provider
+
+The `ElecPriceTibber` provider stores Tibber's end-customer `total` price as
+`elecprice_marketprice_raw_wh`. Missing future slots are forecast from the stored raw history.
+
+Fees are applied if given by the `ElecFee` prediction. Tibber's `total` already contains taxes and
+grid charges, so keep the `ElecFee` consumption fees at zero with this provider. Feed-in fees do
+not affect the electricity price.
+
 ## Feed In Tariff Prediction
 
 Prediction keys:
 
-- `feed_in_tarif_wh`: Feed in tarif per Wh (€/Wh).
-- `feed_in_tarif_kwh`: Feed in tarif per kWh (€/kWh)
+- `feed_in_tariff_raw_wh`: Feed in tarif per Wh, always excluding fees (€/Wh).
+- `feed_in_tariff_wh`: Feed in tarif per Wh, including fees if configured (€/Wh).
+- `feed_in_tariff_kwh`: Feed in tarif per kWh (€/kWh), calculated from `feed_in_tariff_wh`.
 
 Configuration options:
 
-- `feedintarif`: Feed in tariff configuration.
+- `feedintariff`: Feed in tariff configuration.
 
   - `provider`: Feed in tariff provider id of provider to be used.
 
+    - `FeedInTariffAkkudoktor`: Retrieves raw day-ahead market prices from the public
+      Akkudoktor API.
+    - `FeedInTariffEnergyCharts`: Retrieves Energy-Charts day-ahead market prices and extends
+      them to the configured prediction horizon when necessary.
+      With `feedintariff.direct_marketing_enabled` and an `ElecPriceAkkudoktor`,
+      `ElecPriceEnergyCharts`, `ElecPriceSMARD` or `ElecPriceResidualLoad` price provider in the same
+      bidding zone, the series of that provider is mirrored instead of fetching a second one, so
+      purchase and feed-in forecasts do not diverge.
     - `FeedInTariffFixed`: Provides fixed feed in tariff values.
     - `FeedInTariffImport`: Imports from a file or JSON string or by endpoint data provision.
+    - `FeedInTariffTibber`: Retrieves Tibber's native quarter-hour energy-price component.
 
-  - `provider_settings.feed_in_tariff_kwh`: Fixed feed in tariff (€/kWh).
-  - `provider_settings.import_file_path`: Path to the file to import feed in tariff forecast data from.
-  - `provider_settings.import_json`: JSON string, dictionary of feed in tariff value lists.
+  - `energycharts.bidding_zone`: Bidding zone Energy Charts shall provide feed-in tariff for.
+  - `feedintarifffixed.feed_in_tariff_amt_kwh.windows`: The time windows with associated
+    fixed feed-in tariff (Amount/kWh).
+  - `feedintariffimport.import_file_path`: Path to the file to import feed in tariff forecast data from.
+  - `feedintariffimport.import_json`: JSON string, dictionary of feed in tariff value lists.
+
+Fees:
+
+- If `fees` are given by the  ElecFee prediction, the electricity fees are subtracted from the
+  raw feed-in tariff and stored in `feed_in_tariff_wh`.
+- The resulting tariff is calculated as:
+  `raw feed in tariff * (100 - elecfee_feedin_percent_amt) / 100 - elecfee_feedin_amt_wh`
+  where `elecfee_feedin_amt_wh` and `elecfee_feedin_percent_amt` are given by the
+  ElecFee prediction.
+
+### FeedInTariffAkkudoktor Provider
+
+The `FeedInTariffAkkudoktor` provider uses raw day-ahead market prices from
+`https://api.akkudoktor.net/prices` as `feed_in_tariff_raw_wh`. Published prices are extended to
+the configured prediction horizon with the same seasonal ETS or median fallback used by the
+Akkudoktor electricity-price provider.
+
+The Akkudoktor endpoint currently forwards hourly market prices from aWATTar. With a 15-minute
+optimization interval, EOS holds each hourly price constant for its four quarter-hour slots. This
+keeps the slot grid consistent but does not create genuine quarter-hour market prices.
+
+```json
+{
+  "feedintariff": {
+    "provider": "FeedInTariffAkkudoktor"
+  }
+}
+```
+
+Fees are applied if given by the `ElecFee` prediction.
+
+### FeedInTariffDvhubOnline Provider
+
+`FeedInTariffDvhubOnline` loads day-ahead prices from the dvhub.online `/api/prices`
+endpoint for the configured bidding zone. It stores the published 15-minute slots
+as `feed_in_tariff_raw_wh` in EUR/Wh, converted from the API's EUR/MWh prices.
+Fees are applied if given by the `ElecFee` prediction.
+
+Only published prices are stored. An interval missing within the published data has no price
+either. If the data does not cover the configured
+OHMRAKEL42 control horizon, automatic optimization cancels with a
+missing tariff error instead of extending the final known price. Request, response, and storage
+errors also fail the update, including when older prices are already stored.
+Set the control horizon within the published day-ahead window to use this
+provider for automatic optimization.
+
+Example configuration:
+
+```json
+{
+  "feedintariff": {
+    "provider": "FeedInTariffDvhubOnline",
+    "dvhubonline": {
+      "base_url": "https://dvhub.online",
+      "zone": "DE-LU"
+    }
+  }
+}
+```
+
+### FeedInTariffEnergyCharts Provider
+
+The `FeedInTariffEnergyCharts` provider uses the raw Energy-Charts day-ahead market price as the
+feed-in tariff. It stores raw prices in `feed_in_tariff_raw_wh` without adding electricity fees.
+The data is loaded from the Energy-Charts `/price` endpoint for the configured bidding
+zone. The native Energy-Charts resolution, including quarter-hour data, is retained.
+
+Energy-Charts usually supplies prices only for the published day-ahead period. If that data does
+not cover the complete configured prediction horizon, the provider extends it as follows:
+
+- With more than 800 hours of history, an ETS (Holt-Winters exponential smoothing) forecast with
+  weekly seasonality is used.
+- With more than 168 hours of history, an ETS forecast with daily seasonality is used.
+- With less history, the median of the available values is used as a constant fallback.
+
+The seasonal periods are adjusted to the source resolution. For example, quarter-hour data uses
+four values per hour. Values already supplied by Energy-Charts are kept unchanged; only missing
+future slots after the last published price are forecast. Consequently, a 15-minute optimization
+uses four forecast values per hour without converting them to hourly averages.
+
+Fees are applied if given by the `ElecFee` prediction.
+
+Example configuration:
+
+```json
+{
+  "feedintariff": {
+    "provider": "FeedInTariffEnergyCharts",
+    "energycharts": {
+      "bidding_zone": "DE-LU"
+    }
+  }
+}
+```
+
+### FeedInTariffFixed Provider
+
+The `FeedInTariffFixed` provider calculates the day-ahead feed-in tariffs from the configuration
+of feed-in tariff time windows set up by the user.
+
+Fees are applied if given by the `ElecFee` prediction.
 
 ### FeedInTariffImport Provider
 
@@ -232,9 +540,10 @@ The `FeedInTariffImport` provider is designed to import feed in tariff prices fr
   `import_file_path` or `import_json` configuration option.
 - The **PUT** `/v1/prediction/import/FeedInTariffImport` endpoint (recommended for dynamic updates).
 
-The prediction key for the feed in tariff price forecast data is:
+The prediction keys for the feed in tariff price forecast data are:
 
-- `feed_in_tariff_wh`: Feed in tariff price per Wh (€/Wh).
+- `feed_in_tariff_raw_wh`: Feed in tarif per Wh, always excluding fees (€/Wh).
+- `feed_in_tariff_wh`: Feed in tarif per Wh, including fees if wished (€/Wh).
 
 The feed in tariff price forecast data must be provided in one of the formats described in
 <project:#prediction-import-providers>.
@@ -251,6 +560,42 @@ from the configuration may be reloaded. To avoid these issues, use the **PUT** e
 data and rely on file/JSON imports only for initial setup.
 :::
 
+:::{admonition} Note
+:class: note
+No fees are applied, even if given by the `ElecFee` prediction.
+:::
+
+### FeedInTariffSMARD Provider
+
+he `FeedInTariffSMARD` provider retrieves quarter-hourly German/Luxembourg day-ahead prices directly
+from the public SMARD chart-data endpoint. It requests the required weekly chunks only and caches
+the combined response for one hour. Missing quarter-hour slots beyond the published day-ahead
+horizon are generated with the same daily or weekly seasonal ETS forecast as the Energy-Charts
+provider.
+
+Fees are applied if given by the `ElecFee` prediction.
+
+### FeedInTariffTibber Provider
+
+The `FeedInTariffTibber` provider requests `priceInfo` and `priceInfoRange` with
+`resolution: QUARTER_HOURLY` and preserves the native 15-minute timestamps. It uses Tibber's
+`energy` spot-price component without the `tax` part or EOS electricity-price charges. The
+end-customer `total` component is deliberately ignored.
+
+The provider deliberately rejects hourly API responses instead of silently repeating them. It
+reuses `elecprice.tibber.access_token` and `elecprice.tibber.home_id`, so no duplicate credentials
+are needed.
+
+```json
+{
+  "feedintariff": {
+    "provider": "FeedInTariffTibber"
+  }
+}
+```
+
+Fees are applied if given by the `ElecFee` prediction.
+
 ## Load Prediction
 
 Prediction keys:
@@ -264,14 +609,14 @@ Configuration options:
   - `provider`: Load provider id of provider to be used.
 
     - `LoadAkkudoktor`: Retrieves from local database.
-    - `LoadVrm`: Retrieves data from the VRM API by Victron Energy.
+    - `LoadVrm`: Retrieves data from the Victron Remeote Management (VRM) API by Victron Energy.
     - `LoadImport`: Imports from a file or JSON string or by endpoint data provision.
 
-  - `provider_settings.LoadAkkudoktor.loadakkudoktor_year_energy_kwh`: Yearly energy consumption (kWh).
-  - `provider_settings.LoadVRM.load_vrm_token`: API token.
-  - `provider_settings.LoadVRM.load_vrm_idsite`: load_vrm_idsite.
-  - `provider_settings.LoadImport.loadimport_file_path`: Path to the file to import load forecast data from.
-  - `provider_settings.LoadImport.loadimport_json`: JSON string, dictionary of load forecast value lists.
+  - `loadakkudoktor.loadakkudoktor_year_energy_kwh`: Yearly energy consumption (kWh).
+  - `vrm.load_vrm_token`: API token.
+  - `vrm.load_vrm_idsite`: load_vrm_idsite.
+  - `loadimport.loadimport_file_path`: Path to the file to import load forecast data from.
+  - `loadimport.loadimport_json`: JSON string, dictionary of load forecast value lists.
 
 ### LoadAkkudoktor Provider
 
@@ -291,7 +636,9 @@ The `LoadAkkudoktorAdjusted` provider retrieves generic load data from the local
 it to match the annual energy consumption specified in the
 `LoadAkkudoktor.loadakkudoktor_year_energy` configuration option. In addition, the provider refines
 the forecast by incorporating available measured load data, ensuring a more realistic and
-site-specific consumption profile.
+site-specific consumption profile. It compares the last 7 days that every configured load meter
+reports; if a load meter has no readings or stopped reporting more than 7 days ago, the forecast
+stays unadjusted and a warning names the meter.
 
 Prediction keys:
 
@@ -312,12 +659,10 @@ Preferences. This token must be stored in the EOS configuration along with the V
     {
         "load": {
             "provider": "LoadVrm",
-            "provider_settings": {
-                "LoadVRM": {
-                    "load_vrm_token": "dummy-token",
-                    "load_vrm_idsite": 12345
-                }
-             }
+            "vrm": {
+                "token": "dummy-token",
+                "site_id": 12345
+            }
         }
     }
 ```
@@ -371,9 +716,24 @@ Configuration options:
 
   - `provider`: PVForecast provider id of provider to be used.
 
-    - `PVForecastAkkudoktor`: Retrieves from Akkudoktor.net.
-    - `PVForecastVrm`: Retrieves data from the VRM API by Victron Energy.
+    - `PVForecastAkkudoktor`: Retrieves forcast from Akkudoktor.net.
+    - `PVForecastVrm`: Retrieves forecast from the Victron Remote Management (VRM) API.
+    - `PVForecastPVNode`: Retrieves native 15-minute forecasts from the pvnode.com API.
+    - `PVForecastForecastSolar`: Retrieves forecasts from the free Forecast.Solar API.
+    - `PVForecastSolcast`: Retrieves forecasts from the Solcast rooftop-site API.
     - `PVForecastImport`: Imports from a file or JSON string or by endpoint data provision.
+
+  - `vrm.token`: Victron Remote Management (VRM) access token.
+  - `vrm.site_id`: Victron Remote Management (VRM) installation ID.
+  - `pvnode.site_id`: pvnode.com saved-site id. Leave empty for inline mode.
+  - `pvnode.api_key`: pvnode.com API key.
+  - `pvnode.site_id`: pvnode.com saved-site id. Leave empty for inline mode.
+  - `pvnode.forecast_days`: Forecast horizon in days (1-7).
+  - `forecastsolar.api_key`: Forecast.Solar API key (optional).
+  - `solcast.api_key`: Solcast API key.
+  - `solcast.site_id`: Solcast rooftop resource (site) id.
+  - `pvforcastimport.import_file_path`: Path to the file to import PV forecast data from.
+  - `pvforcastimport.import_json`: JSON string, dictionary of PV forecast value lists.
 
   - `planes[].surface_tilt`: Tilt angle from horizontal plane. Ignored for two-axis tracking.
   - `planes[].surface_azimuth`: Orientation (azimuth angle) of the (fixed) plane.
@@ -399,8 +759,6 @@ Configuration options:
   - `planes[].inverter_paco`: AC power rating of the inverter. [W]
   - `planes[].modules_per_string`: Number of the PV modules of the strings of this plane.
   - `planes[].strings_per_inverter`: Number of the strings of the inverter of this plane.
-  - `provider_settings.import_file_path`: Path to the file to import PV forecast data from.
-  - `provider_settings.import_json`: JSON string, dictionary of PV forecast value lists.
 
 ---
 
@@ -564,20 +922,135 @@ Example:
 }
 ```
 
+#### Local Open-Meteo/pvlib backend
+
+`PVForecastAkkudoktor` keeps the remote API as its default backend. To calculate
+PV output locally, keep the same public provider ID and set:
+
+```json
+{
+  "pvforecast": {
+    "provider": "PVForecastAkkudoktor",
+    "akkudoktor": {
+      "backend": "local",
+      "resolution_minutes": 15,
+      "calibration_enabled": false
+    }
+  }
+}
+```
+
+Configure `general.latitude`, `general.longitude` and `pvforecast.planes` as
+usual. The local PVWatts model uses plane peak power, tilt, azimuth, horizon,
+tracking, mounting, losses and inverter power. It does not use the CEC module
+and inverter names required by `PVForecastPVLib`; that provider remains a
+separate option backed by the selected weather provider.
+
+The local backend requests irradiance and weather directly from Open-Meteo,
+then computes DC and AC power with pvlib. Both prediction keys retain their
+units of **W**. Fifteen-minute power samples represent 0.25 hours when converted
+to Wh by an optimizer. Hourly consumers obtain the hourly mean power. Neither
+backend selects or changes the optimization algorithm or the legacy `/optimize`
+request schema.
+
+Open-Meteo radiation timestamps label the preceding interval. By default EOS
+shifts them to interval starts and uses the interval midpoint for solar position.
+Native 15-minute weather is available in Central Europe and North America;
+elsewhere Open-Meteo interpolates hourly weather. See the
+[Open-Meteo API documentation](https://open-meteo.com/en/docs).
+
+Set `calibration_enabled` to true and configure cumulative PV production meter
+keys in `measurement.pv_production_emr_keys` to fit the model against measurements.
+Calibration preserves daily energy while optionally correcting the intraday
+azimuth shape, clamps correction factors and respects inverter capacity.
+Hourly meters are fitted hourly; native quarter-hour meters retain their cadence.
+Readings marked invalid or unavailable do not count for the meter cadence.
+Meters may report at any time stamps: each interval gets the energy interpolated at its
+boundaries. With several PV meters only the period all of them report is fitted, and
+intervals a meter does not fully cover (a reset, or a gap longer than
+`measurement.emr_max_gap_seconds` or the channel's `max_gap_seconds`, see the meter gaps
+in the measurement documentation) are skipped.
+Probable outage or curtailment days are excluded by default. Without sufficient
+usable measurements the uncalibrated physical model is used.
+
+##### Snow on the modules
+
+Set `snow_enabled` to true to model snow lying on the modules. The local backend
+then also requests hourly `snowfall` and `snow_depth` from Open-Meteo and runs the
+NREL snow coverage model (`pvlib.snow.coverage_nrel`) per plane: heavy snowfall
+covers the modules, warmth and sunshine let the snow slide off, and the modules
+count as clear once the ground snow depth drops below `snow_threshold_depth_cm`.
+The forecast is reduced by the covered fraction. No state is stored between runs;
+every update replays the last `snow_lookback_days` of weather to rebuild the
+current coverage.
+
+The weather model alone often misjudges how long snow stays on the modules. With
+`measurement.pv_production_emr_keys` configured (cumulative meter readings in
+kWh), `snow_feedback_enabled` corrects the coverage with the measured production
+of the past hours:
+
+- Production above the snow model clears the coverage at once.
+- Production far below the clean-module model (less than `snow_detection_ratio`)
+  raises the coverage, but only while snow is plausible: snow lies on the ground
+  or the model already holds some coverage. Low production on a snow-free day
+  (curtailment, an inverter fault) is ignored.
+- Persisting snow also slows the modelled slide rate. This fades back with
+  `snow_feedback_memory_hours`, so a warm night after a covered day still clears
+  the modules in the forecast.
+- Snow that the measurements confirmed (at least 20 % coverage) survives a dip in
+  the modelled ground snow depth: weather models switch their snow depth between
+  runs, often for hours without any melt. The coverage then only falls through
+  the slide model, through production that shows clearer modules, through fresh
+  snowfall, or once the modelled ground has been snow-free for twice
+  `snow_feedback_memory_hours` in a row. On flat modules, which the slide model
+  clears slowly, the forecast after a thaw can therefore keep some snow until
+  the first daylight measurement shows the clean modules.
+
+Intervals with possible snow are excluded from the calibration fit, so snow is
+never learned as a permanent model loss. Meter jumps larger than the plant can
+produce are ignored.
+
+```json
+{
+  "pvforecast": {
+    "provider": "PVForecastAkkudoktor",
+    "akkudoktor": {
+      "backend": "local",
+      "snow_enabled": true
+    }
+  },
+  "measurement": {
+    "pv_production_emr_keys": ["pv_production_emr"]
+  }
+}
+```
+
+Transient weather errors are retried. If an update still fails, existing usable
+AC forecasts are retained; a cold start or expired-only forecast reports the
+error. Retention does not extend the available forecast horizon. Calibration and
+forecast settings are listed in the generated PV configuration reference.
+
+Feature-branch configurations using `PVForecastAkkudoktorLocal` and
+`provider_settings.PVForecastAkkudoktorLocal` migrate to the public provider ID
+and `akkudoktor.backend = "local"`. Explicit current `akkudoktor` values take
+precedence over legacy values. Invalid local settings fail validation instead
+of being silently dropped during file migration.
+
 ### PVForecastVrm Provider
 
-The `PVForecastVrm` provider retrieves pv power forecast data from the VRM API by Victron Energy.
-To receive forecasts, the system data must be configured under Dynamic ESS in the VRM portal.
-To query the forecasts, an API token is required, which can also be created in the VRM portal under Preferences.
-This token must be stored in the EOS configuration along with the VRM-Installations-ID.
+The `PVForecastVrm` provider retrieves pv power forecast data from the Victron Remote Management
+(VRM) API by Victron Energy. To receive forecasts, the system data must be configured under Dynamic
+ESS in the VRM portal. To query the forecasts, an API token is required, which can also be created
+in the VRM portal under Preferences. This token must be stored in the EOS configuration along with
+the VRM-Installations-ID (site_id).
 
 ```python
     {
         "pvforecast": {
             "provider": "PVForecastVrm",
-            "provider_settings": {
-                "pvforecast_vrm_token": "dummy-token",
-                "pvforecast_vrm_idsite": 12345
+            "vrm": {
+                "token": "dummy-token",
+                "site_id": 12345
             }
     }
 ```
@@ -603,6 +1076,119 @@ The PV forecast data must be provided in one of the formats described in
 
 The data may additionally or solely be provided by the
 **PUT** `/v1/prediction/import/PVForecastImport` endpoint.
+
+### PVForecastPVLib Provider
+
+The `PVForecastPVLib` provider calculates PV power forecasts locally using the
+[PVLib](https://pvlib-python.readthedocs.io/) simulation library. Unlike the
+API-based providers, no external forecast service is required. The provider
+uses the configured PV system geometry together with the weather prediction
+(`weather_ghi`, `weather_dni`, `weather_dhi`, `weather_temp_air`, etc.) to
+simulate the expected DC module power and AC inverter output.
+
+The provider supports multiple PV planes and automatically sums their power.
+Planes that share the same `inverter_paco` feed a single physical inverter:
+their combined AC output is clipped to that rating, so the forecast never
+exceeds the inverter's AC power rating. Planes with different ratings are
+treated as separate inverters, and planes without a rating are not clipped.
+The configured system loss (`planes[].loss`, percent) is applied to both DC
+and AC output as a factor of `1 - loss / 100`, with the same semantics as
+`PVForecastAkkudoktorLocal`.
+Module and inverter models are selected from the CEC database by name or by
+their nominal power rating. AkkudoktorEOS automatically generates and caches
+the required CEC databases on first use by combining the current SAM database,
+legacy PVLib entries, and the additional EMHASS models.
+
+The following prediction keys are provided:
+
+- `pvforecast_ac_power`: Total AC power (W).
+- `pvforecast_dc_power`: Total DC power (W).
+
+Currently, the configuration options `userhorizon`, `optimalangles`, and
+tracking systems (`trackingtype != 0`) are ignored. If no `albedo` is
+configured, a default value of `0.2` is used.
+
+### PVForecastPVNode Provider
+
+The `PVForecastPVNode` provider retrieves native 15-minute PV power forecasts from the
+[pvnode.com](https://pvnode.com) V2 API. Register a site in the pvnode web app and store the API
+key together with the site id in the EOS configuration (saved-site mode). Alternatively, leave the
+site id empty to send the configured `planes` geometry inline.
+
+```python
+    {
+        "pvforecast": {
+            "provider": "PVForecastPVNode",
+            "pvnode": {
+                "api_key": "your-pvnode-key",
+                "site_id": "your-site-id",
+                "forecast_days": 2
+            }
+        }
+    }
+```
+
+The prediction keys for the PV forecast data are:
+
+- `pvforecast_ac_power`: Total AC power (W).
+- `pvforecast_dc_power`: Total DC power (W).
+
+### PVForecastForecastSolar Provider
+
+The `PVForecastForecastSolar` provider retrieves PV power forecasts from the free
+[Forecast.Solar](https://forecast.solar) API. No API key is required for the public endpoint; an
+optional key raises the rate limit. The location is taken from `general.latitude`/`longitude` and
+the system geometry from the configured `planes` (one request per plane).
+
+The provider integrates Forecast.Solar's instantaneous power samples into 15-minute
+interval-average W before summing the planes. Sunrise and sunset retain their actual
+timestamps during integration; explicit zero boundaries establish nighttime zeros within
+each forecast day. Missing daylight samples, invalid values, and unavailable days remain
+missing. OHMRAKEL42 converts the averages to Wh for its configured 15-minute or hourly slots.
+Refreshing the provider replaces older samples and removes unavailable forecast tails.
+On the first refresh after upgrading, legacy forecasts with non-aligned timestamps are
+cleared, including history, so they cannot distort cadence detection. Later refreshes
+retain the normalized history.
+
+```python
+    {
+        "pvforecast": {
+            "provider": "PVForecastForecastSolar",
+            "forecastsolar": {
+               "api_key": null
+            }
+        }
+    }
+```
+
+The prediction keys for the PV forecast data are:
+
+- `pvforecast_ac_power`: Total AC power (W).
+- `pvforecast_dc_power`: Total DC power (W).
+
+### PVForecastSolcast Provider
+
+The `PVForecastSolcast` provider retrieves PV power forecasts from the
+[Solcast](https://solcast.com) rooftop-site API. Register a rooftop site in the Solcast web app and
+store the API key together with the resource (site) id in the EOS configuration. Note that the free
+tier limits the number of API calls per day.
+
+```python
+    {
+        "pvforecast": {
+            "provider": "PVForecastSolcast",
+            "solcast": {
+                "api_key": "your-solcast-key",
+                "site_id": "your-resource-id"
+            }
+        }
+    }
+```
+
+The prediction keys for the PV forecast data are:
+
+- `pvforecast_ac_power`: Total AC power (W).
+- `pvforecast_dc_power`: Total DC power (W).
 
 ## Weather Prediction
 
@@ -640,10 +1226,10 @@ Configuration options:
     - `BrightSky`: Retrieves from [BrightSky](https://api.brightsky.dev).
     - `ClearOutside`: Retrieves from [ClearOutside](https://clearoutside.com/forecast).
     - `OpenMeteo`: Retrieves from [OpenMeteo](https://api.open-meteo.com/v1/forecast).
-    - `LoadImport`: Imports from a file or JSON string or by endpoint data provision.
+    - `WeatherImport`: Imports from a file or JSON string or by endpoint data provision.
 
-  - `provider_settings.import_file_path`: Path to the file to import weatherforecast data from.
-  - `provider_settings.import_json`: JSON string, dictionary of weather forecast value lists.
+  - `weatherimport.import_file_path`: Path to the file to import weatherforecast data from.
+  - `weatherimport.import_json`: JSON string, dictionary of weather forecast value lists.
 
 ### BrightSky Provider
 
@@ -719,6 +1305,13 @@ The provider provides forecast data for the following prediction keys:
 - `weather_wind_direction`: Wind Direction (°)
 - `weather_wind_speed`: Wind Speed (kmph)
 
+The irradiance keys hold Open-Meteo's instantaneous values at each hour
+(`shortwave_radiation_instant`, `direct_normal_irradiance_instant`,
+`diffuse_radiation_instant`), like the irradiance the BrightSky and ClearOutside providers
+derive from the cloud cover at each record time. Open-Meteo's plain radiation
+variables are means over the preceding hour, and its `direct_radiation` is the beam on the
+horizontal plane, not the direct normal irradiance.
+
 ### WeatherImport Provider
 
 The `WeatherImport` provider is designed to import weather forecast data from a file or a JSON
@@ -750,7 +1343,7 @@ The prediction keys for the weather forecast data are:
 - `weather_wind_direction`: Wind Direction (°)
 - `weather_wind_speed`: Wind Speed (kmph)
 
-The PV forecast data must be provided in one of the formats described in
+The weather forecast data must be provided in one of the formats described in
 <project:#prediction-import-providers>. The data source can be given in the
 `import_file_path` or `import_json` configuration option.
 

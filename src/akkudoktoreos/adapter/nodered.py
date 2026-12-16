@@ -21,7 +21,7 @@ class NodeREDAdapterCommonSettings(SettingsBaseModel):
 
     This is the example flow:
 
-    [HTTP In \\<URL\\>] -> [Function (parse payload)] -> [Debug] -> [HTTP Response]
+    `[HTTP In <URL>] -> [Function (parse payload)] -> [Debug] -> [HTTP Response]`
 
     There are two URLs that are used:
 
@@ -66,7 +66,7 @@ class NodeREDAdapter(AdapterProvider):
         """Return the unique identifier for the adapter provider."""
         return "NodeRED"
 
-    def _update_data(self) -> None:
+    async def _update_data(self) -> None:
         """Custom adapter data update logic.
 
         Data update may be requested at different stages of energy management. The stage can be
@@ -81,8 +81,7 @@ class NodeREDAdapter(AdapterProvider):
             # currently active instructions
             instructions = self.ems.plan().get_active_instructions()
             for instruction in instructions:
-                idx = instruction.id.find("@")
-                resource_id = instruction.id[:idx] if idx != -1 else instruction.id
+                resource_id = instruction.resource_id
                 operation_mode_id = "<unknown>"
                 operation_mode_factor = 0.0
                 if isinstance(instruction, (DDBCInstruction, FRBCInstruction)):
@@ -90,6 +89,13 @@ class NodeREDAdapter(AdapterProvider):
                     operation_mode_factor = instruction.operation_mode_factor
                 data[f"{resource_id}_op_mode"] = operation_mode_id
                 data[f"{resource_id}_op_factor"] = operation_mode_factor
+                if (
+                    isinstance(instruction, FRBCInstruction)
+                    and instruction.peak_shaving_threshold_w is not None
+                ):
+                    data[f"{resource_id}_peak_shaving_threshold_w"] = (
+                        instruction.peak_shaving_threshold_w
+                    )
         elif stage == EnergyManagementStage.DATA_ACQUISITION:
             data = {}
 

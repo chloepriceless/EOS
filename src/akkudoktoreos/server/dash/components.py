@@ -3,13 +3,10 @@ import re
 from typing import Any, Callable, Optional, Union
 
 from fasthtml.common import H1, Button, Div, Li, Select
-from monsterui.daisy import (
-    Alert,
-    AlertT,
-)
 from monsterui.foundations import stringify
 from monsterui.franken import (  # Select: Does not work - using Select from FastHTML instead;; Button: Does not pass hx_vals - using Button from FastHTML instead
     H3,
+    H4,
     ButtonT,
     Card,
     Code,
@@ -22,6 +19,7 @@ from monsterui.franken import (  # Select: Does not work - using Select from Fas
     Form,
     Grid,
     Input,
+    Kbd,
     Option,
     P,
     Pre,
@@ -31,6 +29,27 @@ from monsterui.franken import (  # Select: Does not work - using Select from Fas
 )
 
 from akkudoktoreos.server.dash.context import request_url_for
+from akkudoktoreos.server.dash.markdown import Markdown
+
+# ---------------------------------------------------------------------------
+# HTMX CONTEXT
+# ---------------------------------------------------------------------------
+# All HTMX requests MUST include these elements to preserve UI state.
+#
+# Currently includes:
+# - #config-search → keeps search/filter state across interactions
+#
+# If you add more global UI state (e.g. filters, toggles), include them here.
+# ---------------------------------------------------------------------------
+
+HTMX_STATE_ELEMENTS = [
+    "#config-search",  # search/filter state
+    # "#config-filter", # future: filter dropdown
+    # "#config-scope",  # future: scope selector
+]
+
+HTMX_INCLUDE = ", ".join(HTMX_STATE_ELEMENTS)
+
 
 scrollbar_viewport_styles = (
     "scrollbar-width: none; -ms-overflow-style: none; -webkit-overflow-scrolling: touch;"
@@ -128,24 +147,48 @@ def TextView(*c: Any, cls: Optional[Union[str, tuple]] = None, **kwargs: Any) ->
     return Pre(*c, **kwargs)
 
 
-def Success(*c: Any) -> Alert:
-    return Alert(
+# Colors of the status messages from the theme of EOSdash, readable in light and
+# dark mode: (box, icon). daisyUI's alert colors come from its own color theme and
+# give dark text on a green or gray background in dark mode.
+STATUS_TONES: dict[str, tuple[str, str]] = {
+    "success": ("bg-primary/10 border-primary/40", "text-primary"),
+    "info": ("bg-muted border-border", "text-muted-foreground"),
+    "error": ("bg-destructive/10 border-destructive/40", "text-destructive"),
+}
+
+
+def StatusMessage(tone: str, icon: str, *c: Any) -> Div:
+    """A status message box in the colors of the EOSdash theme.
+
+    Args:
+        tone: ``"success"``, ``"info"`` or ``"error"``, see ``STATUS_TONES``.
+        icon: Name of the icon.
+        *c: Content of the message.
+
+    Returns:
+        The message box, with ``role="alert"``.
+    """
+    box_cls, icon_cls = STATUS_TONES[tone]
+    return Div(
         DivLAligned(
-            UkIcon("check"),
-            TextView(*c),
+            UkIcon(icon, cls=icon_cls),
+            *c,
         ),
-        cls=AlertT.success,
+        role="alert",
+        cls=f"rounded-lg border p-3 text-foreground {box_cls}",
     )
 
 
-def Error(*c: Any) -> Alert:
-    return Alert(
-        DivLAligned(
-            UkIcon("triangle-alert"),
-            TextView(*c),
-        ),
-        cls=AlertT.error,
-    )
+def Success(*c: Any) -> Div:
+    return StatusMessage("success", "check", TextView(*c))
+
+
+def Info(*c: Any) -> Div:
+    return StatusMessage("info", "info", TextView(*c))
+
+
+def Error(*c: Any) -> Div:
+    return StatusMessage("error", "triangle-alert", TextView(*c))
 
 
 def ConfigButton(*c: Any, cls: Optional[Union[str, tuple]] = None, **kwargs: Any) -> Button:
@@ -166,7 +209,7 @@ def ConfigButton(*c: Any, cls: Optional[Union[str, tuple]] = None, **kwargs: Any
     return Button(*c, submit=False, **kwargs)
 
 
-def UpdateError(error_text: str) -> Alert:
+def UpdateError(error_text: str) -> Div:
     """Renders a compact error with collapsible full detail.
 
     Extracts the short pydantic validation message (text after
@@ -177,7 +220,7 @@ def UpdateError(error_text: str) -> Alert:
         error_text: The full error string from a config update failure.
 
     Returns:
-        Alert: A collapsible error element with error styling.
+        Div: A collapsible error element with error styling.
     """
     short = None
     match = re.search(r"validation error for [^\n]+\n([^\n]+)\n\s+([^\[]+)", error_text)
@@ -186,11 +229,12 @@ def UpdateError(error_text: str) -> Alert:
     if not short:
         short = error_text.splitlines()[0].strip()
 
-    return Alert(
+    box_cls, icon_cls = STATUS_TONES["error"]
+    return Div(
         Details(
             Summary(
                 DivLAligned(
-                    UkIcon("triangle-alert"),
+                    UkIcon("triangle-alert", cls=icon_cls),
                     P(short, cls="text-sm ml-2"),
                 ),
                 cls="list-none cursor-pointer",
@@ -200,7 +244,25 @@ def UpdateError(error_text: str) -> Alert:
                 cls="rounded-lg bg-muted p-3 mt-2 max-h-[30vh] overflow-y-auto overflow-x-hidden whitespace-pre-wrap text-xs",
             ),
         ),
-        cls=AlertT.error,
+        role="alert",
+        cls=f"rounded-lg border p-3 text-foreground {box_cls}",
+    )
+
+
+def Badge(icon: str, text: str, tone: str = "muted") -> Div:
+    """A small pill with an icon and a label.
+
+    tone: 'muted' (neutral), 'accent' (highlighted), 'warn' (attention).
+    """
+    palette = {
+        "muted": "bg-muted text-muted-foreground border-border",
+        "accent": "bg-primary/10 text-primary border-primary/30",
+        "warn": "bg-destructive/10 text-destructive border-destructive/30",
+    }[tone]
+    return DivLAligned(
+        UkIcon(icon, cls="w-3.5 h-3.5 shrink-0"),
+        P(text, cls="text-xs font-mono leading-none"),
+        cls=f"inline-flex items-center gap-1 rounded-full border px-2 py-0.5 {palette}",
     )
 
 
@@ -224,6 +286,7 @@ def make_config_update_form() -> Callable[[str, str], Grid]:
                     hx_put=request_url_for("/eosdash/configuration"),
                     hx_target="#page-content",
                     hx_swap="innerHTML",
+                    hx_include=HTMX_INCLUDE,
                 ),
             ),
             id=f"{config_id}-update-form",
@@ -262,6 +325,7 @@ def make_config_update_value_form(
                             .querySelector("[name='{config_id}_selected_value']")
                             .value
                     }}""",
+                    hx_include=HTMX_INCLUDE,
                 ),
                 Select(
                     Option("Select a value...", value="", selected=True, disabled=True),
@@ -336,6 +400,7 @@ def make_config_update_list_form(available_values: list[str]) -> Callable[[str, 
                                 ])].filter(v => v !== "")
                             )
                         }}""",
+                        hx_include=HTMX_INCLUDE,
                     ),
                     Select(
                         Option("Select a value...", value="", selected=True, disabled=True),
@@ -365,6 +430,7 @@ def make_config_update_list_form(available_values: list[str]) -> Callable[[str, 
                                 ])].filter(v => v !== document.querySelector("[name='{config_id}_selected_delete_value']").value.trim())
                             )
                         }}""",
+                        hx_include=HTMX_INCLUDE,
                     ),
                     Select(
                         Option("Select a value...", value="", selected=True, disabled=True),
@@ -382,6 +448,86 @@ def make_config_update_list_form(available_values: list[str]) -> Callable[[str, 
 
     # Return the function that creates a ConfigUpdateListForm instance
     return ConfigUpdateListForm
+
+
+def make_config_update_lazy_select_form(options_source: str) -> Callable[[str, str], Grid]:
+    """Factory for a form that sets a value via a server-filtered select.
+
+    Unlike make_config_update_value_form, the <select> is never populated
+    with the full candidate list up front. A search Input drives an HTMX
+    GET against /eosdash/configuration/options/{options_source} which
+    returns a capped, filtered <select> fragment — safe for lists with
+    thousands of entries (e.g. the pvlib CEC module/inverter database).
+
+    Args:
+        options_source: Registry key into uihints.LAZY_OPTIONS_SOURCES.
+
+    Returns:
+        A function (config_name: str, value: str) -> Grid
+    """
+
+    def ConfigUpdateLazySelectForm(config_name: str, value: str) -> Grid:
+        config_id = config_name.lower().replace(".", "-")
+        select_id = f"{config_id}-lazy-select"
+        select_name = f"{config_id}_lazy_selected_value"
+
+        # value arrives JSON-encoded (e.g. '"SomeModule"') same as the
+        # other form factories receive it from ConfigCard.
+        try:
+            parsed = json.loads(value) if value else None
+        except (TypeError, ValueError):
+            parsed = value
+        current = "" if parsed is None else str(parsed)
+
+        return Grid(
+            DivRAligned(P("update value")),
+            DivHStacked(
+                ConfigButton(
+                    "Set",
+                    hx_put=request_url_for("/eosdash/configuration"),
+                    hx_target="#page-content",
+                    hx_swap="innerHTML",
+                    hx_vals=f"""js:{{
+                        action: "update",
+                        key: "{config_name}",
+                        value: document.querySelector("#{select_id}").value
+                    }}""",
+                    hx_include=HTMX_INCLUDE,
+                ),
+                Div(
+                    Input(
+                        placeholder="Type to search…",
+                        id=f"{config_id}-lazy-search",
+                        autocomplete="off",
+                        hx_get=request_url_for(f"/eosdash/configuration/options/{options_source}"),
+                        hx_trigger="load, keyup delay:300ms",
+                        # hx_trigger="load, keyup",
+                        hx_target=f"#{select_id}",
+                        hx_swap="outerHTML",
+                        hx_vals=f"""js:{{
+                            search: this.value,
+                            select_id: {json.dumps(select_id)},
+                            name: {json.dumps(select_name)},
+                            current: {json.dumps(current)}
+                        }}""",
+                        cls="border rounded px-3 py-2 mb-1 w-full",
+                    ),
+                    Select(
+                        Option(current, value=current, selected=True)
+                        if current
+                        else Option("Select a value...", value="", selected=True, disabled=True),
+                        id=select_id,
+                        name=select_name,
+                        required=True,
+                        cls="border rounded px-3 py-2 w-full",
+                    ),
+                    cls="col-span-4",
+                ),
+            ),
+            id=f"{config_id}-update-lazy-select-form",
+        )
+
+    return ConfigUpdateLazySelectForm
 
 
 def make_config_update_map_form(
@@ -427,6 +573,7 @@ def make_config_update_map_form(
                                 )
                             )
                         }}""",
+                        hx_include=HTMX_INCLUDE,
                     ),
                     (
                         Select(
@@ -478,6 +625,7 @@ def make_config_update_map_form(
                                 )
                             )
                         }}""",
+                        hx_include=HTMX_INCLUDE,
                     ),
                     Select(
                         Option("Select key...", value="", selected=True, disabled=True),
@@ -500,11 +648,129 @@ def make_config_update_time_windows_windows_form(
 ) -> Callable[[str, str], Grid]:
     """Factory for a form that edits the windows field of a TimeWindowSequence.
 
+    Renders one collapsible row per existing window with inline edit inputs
+    pre-filled with the current values, a two-click delete control (trash icon
+    arms on first click, red confirm button on second), and an "Add window"
+    section at the bottom for appending new entries.
+
     Args:
-        value_description: If given, a numeric value field is included in the form
-            and shown in the column header (e.g. "electricity_price_kwh [Amt/kWh]").
-            If None, no value field is rendered.
+        value_description: If given, a numeric value field is included in
+            both the edit rows and the add section, labelled with this string
+            (e.g. ``"electricity_price_kwh [Amt/kWh]"``).  When ``None`` no
+            value field is rendered.
+
+    Returns:
+        A factory ``(config_name: str, value: str) -> Grid``.
     """
+    DOW_LABELS = [
+        "0 – Monday",
+        "1 – Tuesday",
+        "2 – Wednesday",
+        "3 – Thursday",
+        "4 – Friday",
+        "5 – Saturday",
+        "6 – Sunday",
+    ]
+
+    DOW_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+    def _dow_select(name: str, current: Optional[int]) -> Select:
+        """Render a day-of-week dropdown pre-selected to *current*."""
+        return Select(
+            Option("— any day —", value="", selected=(current is None)),
+            *[
+                Option(lbl, value=str(i), selected=(current == i))
+                for i, lbl in enumerate(DOW_LABELS)
+            ],
+            name=name,
+            cls="border rounded px-2 py-1 text-sm",
+        )
+
+    MONTH_LABELS = [
+        "1 – January",
+        "2 – February",
+        "3 – March",
+        "4 – April",
+        "5 – May",
+        "6 – June",
+        "7 – July",
+        "8 – August",
+        "9 – September",
+        "10 – October",
+        "11 – November",
+        "12 – December",
+    ]
+
+    MONTH_SHORT = [
+        "Jan",
+        "Feb",
+        "Mar",
+        "Apr",
+        "May",
+        "Jun",
+        "Jul",
+        "Aug",
+        "Sep",
+        "Oct",
+        "Nov",
+        "Dec",
+    ]
+
+    def _month_select(name: str, current: Optional[int]) -> Select:
+        """Render a month dropdown pre-selected to *current*."""
+        return Select(
+            Option("— any month —", value="", selected=(current is None)),
+            *[
+                Option(lbl, value=str(i), selected=(current == i))
+                for i, lbl in enumerate(MONTH_LABELS, start=1)
+            ],
+            name=name,
+            cls="border rounded px-2 py-1 text-sm",
+        )
+
+    def _window_summary(win: dict) -> Div:
+        """Render a window as a compact row of attribute pills."""
+        pills: list[Any] = []
+
+        # Time range: "08:00 → 8 hours" (or "→ 16:00" if end_time given)
+        start = win.get("start_time") or "?"
+        dur = win.get("duration") or None
+        end_time = win.get("end_time") or None
+        if dur and end_time:
+            time_text = f"{start}  ·  +{dur}  or  until {end_time}"
+        elif end_time:
+            time_text = f"{start}  →  {end_time}"
+        else:
+            time_text = f"{start}  +  {dur or '?'}"
+        pills.append(Badge("clock", time_text, tone="accent"))
+
+        # Value (only if the form has a value field)
+        if value_description is not None:
+            val = win.get("value")
+            if val is not None:
+                pills.append(Badge("coins", str(val)))
+
+        # Day of week
+        dow = win.get("day_of_week")
+        if dow is not None and 0 <= int(dow) < 7:
+            pills.append(Badge("calendar-days", DOW_SHORT[int(dow)]))
+
+        # Month
+        month = win.get("month")
+        if month is not None and 1 <= int(month) <= 12:
+            pills.append(Badge("calendar", MONTH_SHORT[int(month) - 1]))
+
+        # Exact date
+        date_val = win.get("date")
+        if date_val:
+            pills.append(Badge("calendar-clock", str(date_val)))
+
+        # Locale
+        locale_val = win.get("locale")
+        if locale_val:
+            pills.append(Badge("globe", str(locale_val)))
+
+        return DivHStacked(*pills, cls="flex-wrap gap-1.5 ml-2")
 
     def ConfigUpdateTimeWindowsWindowsForm(config_name: str, value: str) -> Grid:
         config_id = config_name.lower().replace(".", "-")
@@ -515,125 +781,231 @@ def make_config_update_time_windows_windows_form(
         except (json.JSONDecodeError, AttributeError):
             current_windows = []
 
-        DOW_LABELS = [
-            "0 – Monday",
-            "1 – Tuesday",
-            "2 – Wednesday",
-            "3 – Thursday",
-            "4 – Friday",
-            "5 – Saturday",
-            "6 – Sunday",
-        ]
+        num_cols = 7 + (1 if value_description is not None else 0)
 
-        # ---- Existing windows rows ----
+        # ----------------------------------------------------------------
+        # Existing window rows — each is a collapsible <details> with
+        # pre-filled edit inputs and a two-click delete control.
+        # ----------------------------------------------------------------
         window_rows = []
         for idx, win in enumerate(current_windows):
-            start_time = win.get("start_time", "")
-            duration = win.get("duration", "")
-            dow = win.get("day_of_week")
-            date_val = win.get("date")
-            locale_val = win.get("locale")
-
-            dow_str = f"  dow={dow}" if dow is not None else ""
-            date_str = f"  date={date_val}" if date_val else ""
-            locale_str = f"  locale={locale_val}" if locale_val else ""
-
-            if value_description is not None:
-                val = win.get("value", "")
-                val_str = f"  |  {val} {value_description}"
-            else:
-                val_str = ""
-
-            label = f"{start_time}  |  {duration}{val_str}{dow_str}{date_str}{locale_str}"
-
+            wid = f"{config_id}_w{idx}"
             remaining = [w for i, w in enumerate(current_windows) if i != idx]
-            remaining_json = json.dumps(json.dumps(remaining))
-            window_rows.append(
-                DivHStacked(
+            rem_json = json.dumps(json.dumps(remaining))
+
+            # --- Two-click delete ---
+            delete_ctrl = Details(
+                Summary(
+                    UkIcon(
+                        "trash-2", cls="text-muted-foreground hover:text-destructive cursor-pointer"
+                    ),
+                    cls="list-none",
+                ),
+                Div(
                     ConfigButton(
                         UkIcon("trash-2"),
+                        " Confirm delete",
                         hx_put=request_url_for("/eosdash/configuration"),
                         hx_target="#page-content",
                         hx_swap="innerHTML",
-                        hx_vals=f'js:{{ action: "update", key: "{config_name}", value: {remaining_json} }}',
-                        cls="px-2 py-1",
+                        hx_vals=f'js:{{ action: "update", key: "{config_name}", value: {rem_json} }}',
+                        hx_include=HTMX_INCLUDE,
+                        cls="px-3 py-1 text-sm bg-destructive text-destructive-foreground hover:bg-destructive/90",
                     ),
-                    P(label, cls="ml-2 text-sm font-mono"),
+                    cls="absolute z-10 mt-1 p-2 rounded-md border bg-background shadow-md",
+                ),
+                cls="relative",
+            )
+
+            # --- Save-edit JS: build updated list with this window replaced ---
+            before_json = json.dumps(current_windows[:idx])
+            after_json = json.dumps(current_windows[idx + 1 :])
+            val_js_read = (
+                f"const val = parseFloat(document.querySelector(\"[name='{wid}_value']\").value);"
+                if value_description is not None
+                else ""
+            )
+            val_js_guard = "isNaN(val)" if value_description is not None else "false"
+            val_js_field = "value: val," if value_description is not None else ""
+
+            save_button = ConfigButton(
+                UkIcon("save"),
+                " Save",
+                hx_put=request_url_for("/eosdash/configuration"),
+                hx_target="#page-content",
+                hx_swap="innerHTML",
+                hx_vals=f"""js:{{
+                    action: "update",
+                    key: "{config_name}",
+                    value: (() => {{
+                        const start    = document.querySelector("[name='{wid}_start_time']").value.trim();
+                        const dur      = document.querySelector("[name='{wid}_duration']").value.trim();
+                        const end      = document.querySelector("[name='{wid}_end_time']").value.trim();
+                        {val_js_read}
+                        const dowRaw   = document.querySelector("[name='{wid}_dow']").value;
+                        const monthRaw = document.querySelector("[name='{wid}_month']").value;
+                        const date     = document.querySelector("[name='{wid}_date']").value.trim();
+                        const locale   = document.querySelector("[name='{wid}_locale']").value.trim();
+                        if (!start || {val_js_guard}) return {json.dumps(json.dumps(current_windows))};
+                        const edited = {{
+                            start_time:  start,
+                            duration:    dur !== "" ? dur : "PT0S",
+                            end_time:    end      !== "" ? end                : null,
+                            {val_js_field}
+                            day_of_week: dowRaw   !== "" ? parseInt(dowRaw)   : null,
+                            month:       monthRaw !== "" ? parseInt(monthRaw) : null,
+                            date:        date     !== "" ? date               : null,
+                            locale:      locale   !== "" ? locale             : null,
+                        }};
+                        const updated = [...{before_json}, edited, ...{after_json}];
+                        return JSON.stringify(updated);
+                    }})()
+                }}""",
+                hx_include=HTMX_INCLUDE,
+            )
+
+            # --- Edit inputs pre-filled from current window ---
+            edit_cols = [
+                Input(
+                    value=win.get("start_time", ""),
+                    name=f"{wid}_start_time",
+                    placeholder="e.g. 08:00",
+                    cls="border rounded px-2 py-1 text-sm",
+                ),
+                Input(
+                    value=win.get("duration", ""),
+                    name=f"{wid}_duration",
+                    placeholder="e.g. 8 hours",
+                    cls="border rounded px-2 py-1 text-sm",
+                ),
+                Input(
+                    value=win.get("end_time", "") or "",
+                    name=f"{wid}_end_time",
+                    placeholder="e.g. 06:00 (optional)",
+                    cls="border rounded px-2 py-1 text-sm",
+                ),
+            ]
+            if value_description is not None:
+                edit_cols.append(
+                    Input(
+                        value=str(win.get("value", "")),
+                        name=f"{wid}_value",
+                        type="number",
+                        step="0.001",
+                        cls="border rounded px-2 py-1 text-sm",
+                    )
+                )
+            edit_cols += [
+                _dow_select(f"{wid}_dow", win.get("day_of_week")),
+                _month_select(f"{wid}_month", win.get("month")),
+                Input(
+                    value=win.get("date") or "",
+                    name=f"{wid}_date",
+                    placeholder="YYYY-MM-DD",
+                    cls="border rounded px-2 py-1 text-sm",
+                ),
+                Input(
+                    value=win.get("locale") or "",
+                    name=f"{wid}_locale",
+                    placeholder="e.g. de",
+                    cls="border rounded px-2 py-1 text-sm",
+                ),
+            ]
+
+            window_rows.append(
+                Details(
+                    Summary(
+                        DivHStacked(
+                            delete_ctrl,
+                            Div(
+                                _window_summary(win),
+                                cls="cursor-pointer",  # keep the whole row clickable to expand
+                            ),
+                        ),
+                        cls="list-none",
+                    ),
+                    Grid(
+                        Grid(*edit_cols, cols=num_cols, cls="gap-2 mt-2"),
+                        save_button,
+                        cols=1,
+                        cls="gap-2 mt-1 p-2 border rounded-md bg-muted/30",
+                    ),
                 )
             )
 
-        # ---- Column headers and inputs ----
-        num_cols = 5 + (1 if value_description is not None else 0)
+        # ----------------------------------------------------------------
+        # Add new window section
+        # ----------------------------------------------------------------
+        add_wid = f"{config_id}_new"
 
         header_cols = [
-            P("start_time *", cls="text-xs text-muted-foreground font-semibold"),
-            P("duration *", cls="text-xs text-muted-foreground font-semibold"),
+            P("start time *", cls="text-xs text-muted-foreground font-semibold"),
+            P("duration", cls="text-xs text-muted-foreground font-semibold"),
+            P("end time", cls="text-xs text-muted-foreground font-semibold"),
         ]
-        input_cols = [
+        add_input_cols = [
             Input(
                 placeholder="e.g. 08:00 Europe/Berlin",
-                name=f"{config_id}_tw_start_time",
+                name=f"{add_wid}_start_time",
                 cls="border rounded px-2 py-1 text-sm",
             ),
             Input(
                 placeholder="e.g. 8 hours",
-                name=f"{config_id}_tw_duration",
+                name=f"{add_wid}_duration",
+                cls="border rounded px-2 py-1 text-sm",
+            ),
+            Input(
+                placeholder="e.g. 06:00 (optional)",
+                name=f"{add_wid}_end_time",
                 cls="border rounded px-2 py-1 text-sm",
             ),
         ]
-
         if value_description is not None:
             header_cols.append(
                 P(f"{value_description} *", cls="text-xs text-muted-foreground font-semibold")
             )
-            input_cols.append(
+            add_input_cols.append(
                 Input(
                     placeholder="e.g. 0.288",
-                    name=f"{config_id}_tw_value",
+                    name=f"{add_wid}_value",
                     type="number",
                     step="0.001",
                     cls="border rounded px-2 py-1 text-sm",
                 )
             )
-
         header_cols += [
-            P("day_of_week", cls="text-xs text-muted-foreground font-semibold"),
+            P("day of week", cls="text-xs text-muted-foreground font-semibold"),
+            P("month", cls="text-xs text-muted-foreground font-semibold"),
             P("date (YYYY-MM-DD)", cls="text-xs text-muted-foreground font-semibold"),
             P("locale", cls="text-xs text-muted-foreground font-semibold"),
         ]
-        input_cols += [
-            Select(
-                Option("— any day —", value="", selected=True),
-                *[Option(lbl, value=str(i)) for i, lbl in enumerate(DOW_LABELS)],
-                name=f"{config_id}_tw_dow",
-                cls="border rounded px-2 py-1 text-sm",
-            ),
+        add_input_cols += [
+            _dow_select(f"{add_wid}_dow", None),
+            _month_select(f"{add_wid}_month", None),
             Input(
                 placeholder="e.g. 2025-12-24",
-                name=f"{config_id}_tw_date",
+                name=f"{add_wid}_date",
                 cls="border rounded px-2 py-1 text-sm",
             ),
             Input(
                 placeholder="e.g. de",
-                name=f"{config_id}_tw_locale",
+                name=f"{add_wid}_locale",
                 cls="border rounded px-2 py-1 text-sm",
             ),
         ]
 
-        # ---- JS for Add button ----
         current_json = json.dumps(json.dumps(current_windows))
-        if value_description is not None:
-            val_js_read = f"const val = parseFloat(document.querySelector(\"[name='{config_id}_tw_value']\").value);"
-            val_js_guard = "isNaN(val)"
-            val_js_field = "value: val,"
-        else:
-            val_js_read = ""
-            val_js_guard = "false"
-            val_js_field = ""
+        add_val_js_read = (
+            f"const val = parseFloat(document.querySelector(\"[name='{add_wid}_value']\").value);"
+            if value_description is not None
+            else ""
+        )
+        add_val_js_guard = "isNaN(val)" if value_description is not None else "false"
+        add_val_js_field = "value: val," if value_description is not None else ""
 
         add_section = Grid(
             Grid(*header_cols, cols=num_cols),
-            Grid(*input_cols, cols=num_cols),
+            Grid(*add_input_cols, cols=num_cols),
             ConfigButton(
                 UkIcon("plus"),
                 " Add window",
@@ -644,26 +1016,31 @@ def make_config_update_time_windows_windows_form(
                     action: "update",
                     key: "{config_name}",
                     value: (() => {{
-                        const start  = document.querySelector("[name='{config_id}_tw_start_time']").value.trim();
-                        const dur    = document.querySelector("[name='{config_id}_tw_duration']").value.trim();
-                        {val_js_read}
-                        const dowRaw = document.querySelector("[name='{config_id}_tw_dow']").value;
-                        const date   = document.querySelector("[name='{config_id}_tw_date']").value.trim();
-                        const locale = document.querySelector("[name='{config_id}_tw_locale']").value.trim();
-                        if (!start || !dur || {val_js_guard}) return {current_json};
+                        const start    = document.querySelector("[name='{add_wid}_start_time']").value.trim();
+                        const dur      = document.querySelector("[name='{add_wid}_duration']").value.trim();
+                        const end      = document.querySelector("[name='{add_wid}_end_time']").value.trim();
+                        {add_val_js_read}
+                        const dowRaw   = document.querySelector("[name='{add_wid}_dow']").value;
+                        const monthRaw = document.querySelector("[name='{add_wid}_month']").value;
+                        const date     = document.querySelector("[name='{add_wid}_date']").value.trim();
+                        const locale   = document.querySelector("[name='{add_wid}_locale']").value.trim();
+                        if (!start || {add_val_js_guard}) return {current_json};
                         const newWin = {{
-                            start_time: start,
-                            duration: dur,
-                            {val_js_field}
-                            day_of_week: dowRaw !== "" ? parseInt(dowRaw) : null,
-                            date:        date   !== "" ? date             : null,
-                            locale:      locale !== "" ? locale           : null,
+                            start_time:  start,
+                            duration:    dur !== "" ? dur : "PT0S",
+                            end_time:    end      !== "" ? end                : null,
+                            {add_val_js_field}
+                            day_of_week: dowRaw   !== "" ? parseInt(dowRaw)   : null,
+                            month:       monthRaw !== "" ? parseInt(monthRaw) : null,
+                            date:        date     !== "" ? date               : null,
+                            locale:      locale   !== "" ? locale             : null,
                         }};
                         const existing = {json.dumps(current_windows)};
                         existing.push(newWin);
                         return JSON.stringify(existing);
                     }})()
                 }}""",
+                hx_include=HTMX_INCLUDE,
             ),
             cols=1,
             cls="gap-2 mt-2",
@@ -675,7 +1052,8 @@ def make_config_update_time_windows_windows_form(
                 *window_rows,
                 P("Add new window", cls="text-sm font-semibold mt-3 mb-1"),
                 P(
-                    "* required  |  day_of_week: overridden by date if both set",
+                    "* required  |  date, day_of_week and month apply to the start date. "
+                    "Overnight windows remain applicable after midnight.",
                     cls="text-xs text-muted-foreground mb-1",
                 ),
                 add_section,
@@ -696,6 +1074,7 @@ def ConfigCard(
     default: str,
     description: str,
     deprecated: Optional[Union[str, bool]],
+    scope: Optional[list[str]],
     update_error: Optional[str],
     update_value: Optional[str],
     update_open: Optional[bool],
@@ -757,7 +1136,14 @@ def ConfigCard(
                 cls="list-none",
             ),
             Grid(
-                TextView(description),
+                Div(
+                    DivHStacked(
+                        *[Kbd(s) for s in scope],
+                    )
+                    if scope
+                    else None,
+                    Markdown(description),
+                ),
                 P(config_type),
             )
             if not deprecated
@@ -795,6 +1181,35 @@ def ConfigCard(
     )
 
 
+def ConfigSection(
+    title: str, *content: Any, open: bool = False, compact: bool = False, **kwargs: Any
+) -> Details:
+    """Collapsible section for grouping configuration entries.
+
+    Args:
+        title: Title shown in the summary.
+        *content: Content of the section.
+        open: Whether the section is open.
+        compact: Smaller title and less padding, e.g. for pages with plots.
+        **kwargs: Further attributes of the ``details`` element, e.g. ``data_*``.
+    """
+    heading = H4(title, cls="text-base") if compact else H3(title, cls="ml-2")
+    return Details(
+        Summary(
+            Div(
+                UkIcon("chevron-right", cls="transition-transform group-open:rotate-90"),
+                heading,
+                cls="flex items-center gap-2 cursor-pointer",
+            ),
+            cls="list-none",
+        ),
+        Div(*content, cls="space-y-2 mt-2" if compact else "space-y-3 mt-3"),
+        open=open,
+        cls="group border rounded-md px-3 py-2" if compact else "group border rounded-lg p-2",
+        **kwargs,
+    )
+
+
 def DashboardHeader(title: Optional[str]) -> Div:
     """Creates a styled header with a title.
 
@@ -826,6 +1241,7 @@ def DashboardFooter(*c: Any, path: str) -> Card:
         hx_trigger="every 5s",
         hx_target="#footer-content",
         hx_swap="innerHTML",
+        hx_include=HTMX_INCLUDE,
     )
 
 
@@ -866,6 +1282,7 @@ def DashboardTabs(dashboard_items: dict[str, str]) -> Card:
                 hx_target="#page-content",
                 hx_swap="innerHTML",
                 hx_vals='js:{ "dark": window.matchMedia("(prefers-color-scheme: dark)").matches }',
+                hx_include=HTMX_INCLUDE,
             ),
         )
         for menu, path in dashboard_items.items()
@@ -911,5 +1328,5 @@ def Page(
         DashboardTabs(dashboard_items),
         DashboardContent(content),
         DashboardFooter(footer_content, path=footer_path),
-        cls=("bg-background text-foreground w-screen p-4 space-y-4", ContainerT.xl),
+        cls=("bg-background text-foreground p-4 space-y-4", ContainerT.xl),
     )

@@ -1,25 +1,39 @@
 """Server Module."""
 
-import grp
+import errno
 import ipaddress
 import os
-import pwd
 import re
 import socket
+import sys
 import time
-from typing import Optional
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+try:
+    # Only available on Linux/Unix type systems
+    import grp
+    import pwd
+except ModuleNotFoundError:
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
 
 import psutil
 from loguru import logger
 from pydantic import Field, field_validator
 
-from akkudoktoreos.config.configabc import SettingsBaseModel
+from akkudoktoreos.config.configabc import SettingsBaseModel, is_home_assistant_addon
 from akkudoktoreos.core.coreabc import get_config
 
 
 def get_default_host() -> str:
     """Default host for EOS."""
     return "127.0.0.1"
+
+
+def get_default_port() -> int:
+    """Default port for EOS."""
+    return 8503
 
 
 def get_host_ip() -> str:
@@ -68,8 +82,7 @@ def validate_ip_or_hostname(value: str) -> str:
         raise ValueError(f"Not a valid hostname: {value}")
 
     hostname_regex = re.compile(
-        r"^(?=.{1,253}$)(?!-)[A-Z\d-]{1,63}(?<!-)"
-        r"(?:\.(?!-)[A-Z\d-]{1,63}(?<!-))*\.?$",
+        r"^(?=.{1,253}$)(?!-)[A-Z\d-]{1,63}(?<!-)" r"(?:\.(?!-)[A-Z\d-]{1,63}(?<!-))*\.?$",
         re.IGNORECASE,
     )
     if not bool(hostname_regex.fullmatch(value)):
@@ -82,74 +95,116 @@ def validate_ip_or_hostname(value: str) -> str:
     return value
 
 
-def wait_for_port_free(port: int, timeout: int = 0, waiting_app_name: str = "App") -> bool:
-    """Wait for a network port to become free, with timeout.
+def _is_port_available(port: int) -> bool:
+    """Check TCP binding on local IPv4 and IPv6 addresses without inspecting PIDs."""
+    addresses = [(socket.AF_INET, "")]
+    if socket.has_ipv6:
+        addresses.append((socket.AF_INET6, "::"))
 
-    Checks if the port is currently in use and logs warnings with process details.
-    Retries every 3 seconds until timeout is reached.
+    # Reuse avoids waiting for TIME_WAIT connections. On macOS, a wildcard bind
+    # with reuse can coexist with a listener on a specific interface, so probe
+    # each local address too. Interface enumeration does not inspect processes.
+    try:
+        interface_addresses = [
+            (address.family, address.address)
+            for interface in psutil.net_if_addrs().values()
+            for address in interface
+            if address.family == socket.AF_INET
+            or (socket.has_ipv6 and address.family == socket.AF_INET6)
+        ]
+    except (psutil.Error, OSError):
+        interface_addresses = []
+    addresses.extend(interface_addresses)
+
+    for family, address in dict.fromkeys(addresses):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                # Fall back to exclusive probes if interface details are unavailable.
+                if os.name != "nt" and interface_addresses:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if os.name == "nt" and exclusive is not None:
+                    probe.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+                if family == socket.AF_INET6:
+                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    # Preserve the scope ID required for link-local IPv6 binds.
+                    sockaddr = socket.getaddrinfo(
+                        address, port, family, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+                    )[0][4]
+                    probe.bind(sockaddr)
+                else:
+                    probe.bind((address, port))
+        except OSError as error:
+            if error.errno in (errno.EADDRINUSE, errno.EACCES):
+                return False
+            if address not in ("", "::") and error.errno == errno.EADDRNOTAVAIL:
+                # A local interface may disappear after enumeration.
+                continue
+            if family == socket.AF_INET6 and error.errno in (
+                errno.EAFNOSUPPORT,
+                errno.EPROTONOSUPPORT,
+                errno.EADDRNOTAVAIL,
+            ):
+                # Python may support IPv6 even when it is disabled on this host.
+                continue
+            raise
+    return True
+
+
+def wait_for_port_free(port: int, timeout: int = 0, waiting_app_name: str = "App") -> bool:
+    """Wait for a TCP port to become available for binding, with a bounded timeout.
+
+    Probe IPv4 and supported IPv6 sockets, retrying at most every three seconds.
+    Process details are optional diagnostics when the port remains unavailable.
 
     Args:
-        port: The network port number to check
-        timeout: Maximum seconds to wait (0 means check once without waiting)
-        waiting_app_name: Name of the application waiting for the port
+        port: The network port number to check.
+        timeout: Maximum seconds to wait (0 means check once without waiting).
+        waiting_app_name: Name of the application waiting for the port.
 
     Returns:
-        bool: True if port is free, False if port is still in use after timeout
+        True if the port can be bound, False if it remains unavailable.
 
     Raises:
-        ValueError: If port number or timeout is invalid
-        psutil.Error: If there are problems accessing process information
+        ValueError: If the port number or timeout is invalid.
+        OSError: If socket probing fails for reasons other than an unavailable port
+            or unsupported IPv6.
     """
     if not 0 <= port <= 65535:
         raise ValueError(f"Invalid port number: {port}")
     if timeout < 0:
         raise ValueError(f"Invalid timeout: {timeout}")
 
-    def get_processes_using_port() -> list[dict]:
-        """Get info about processes using the specified port."""
-        processes: list[dict] = []
-        seen_pids: set[int] = set()
-
-        try:
-            for conn in psutil.net_connections(kind="inet"):
-                if conn.laddr.port == port and conn.pid not in seen_pids:
-                    try:
-                        process = psutil.Process(conn.pid)
-                        seen_pids.add(conn.pid)
-                        processes.append(process.as_dict(attrs=["pid", "cmdline"]))
-                    except psutil.NoSuchProcess:
-                        continue
-        except psutil.Error as e:
-            logger.error(f"Error checking port {port}: {e}")
-            raise
-
-        return processes
-
-    retries = max(int(timeout / 3), 1) if timeout > 0 else 1
-
-    for _ in range(retries):
-        process_info = get_processes_using_port()
-
-        if not process_info:
+    deadline = time.monotonic() + timeout
+    while True:
+        if _is_port_available(port):
             return True
-
-        if timeout <= 0:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-
         logger.info(f"{waiting_app_name} waiting for port {port} to become free...")
-        time.sleep(3)
+        time.sleep(min(3.0, remaining))
 
-    if process_info:
-        logger.warning(
-            f"{waiting_app_name} port {port} still in use after waiting {timeout} seconds."
-        )
-        for info in process_info:
-            logger.warning(
-                f"Process using port - PID: {info['pid']}, Command: {' '.join(info['cmdline'])}"
-            )
+    logger.warning(f"{waiting_app_name} port {port} still in use after waiting {timeout} seconds.")
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.Error, OSError) as error:
+        logger.debug(f"Process details unavailable for port {port}: {error}")
         return False
 
-    return True
+    seen_pids: set[int] = set()
+    for conn in connections:
+        if not conn.laddr or conn.laddr.port != port or conn.pid is None or conn.pid in seen_pids:
+            continue
+        seen_pids.add(conn.pid)
+        try:
+            process = psutil.Process(conn.pid)
+            cmdline = process.cmdline()
+        except (psutil.Error, OSError):
+            # Protected or disappearing processes do not change the port result.
+            continue
+        logger.warning(f"Process using port - PID: {conn.pid}, Command: {' '.join(cmdline)}")
+    return False
 
 
 def drop_root_privileges(run_as_user: Optional[str] = None) -> bool:
@@ -180,6 +235,12 @@ def drop_root_privileges(run_as_user: Optional[str] = None) -> bool:
         - The target user must exist inside the container (valid entry in
           ``/etc/passwd`` and ``/etc/group``).
     """
+    if pwd is None or grp is None or not hasattr(os, "geteuid"):
+        if run_as_user is not None:
+            logger.error(f"Privilege switching is not supported on `{sys.platform}`.")
+            return False
+        return True
+
     # Determine current user
     current_user = pwd.getpwuid(os.geteuid()).pw_name
 
@@ -246,6 +307,27 @@ def drop_root_privileges(run_as_user: Optional[str] = None) -> bool:
     return True
 
 
+def switch_user(run_as_user: Optional[str] = None) -> None:
+    """Switch to a less privileged user. Refuse to go on as root if that fails.
+
+    A process that is not root can not switch the user, e.g. in a container that is started with
+    another user. It goes on, as it has no privileges to drop.
+
+    Args:
+        run_as_user (Optional[str]): The name of the user, None to keep the current one.
+
+    Raises:
+        RuntimeError: If the process still runs as root although another user is required.
+    """
+    if drop_root_privileges(run_as_user=run_as_user):
+        return
+    if hasattr(os, "geteuid") and (os.geteuid() == 0 or os.getuid() == 0):
+        raise RuntimeError(
+            f"Could not switch to user '{run_as_user}', see the log. The server does not start as "
+            "root instead. Set the user to 'root' to run it as root on purpose."
+        )
+
+
 def fix_data_directories_permissions(run_as_user: Optional[str] = None) -> None:
     """Ensure correct ownership for data directories.
 
@@ -255,10 +337,16 @@ def fix_data_directories_permissions(run_as_user: Optional[str] = None) -> None:
     The function may require root privileges to change file ownership. It logs an error message
     if a path ownership can not be updated.
 
+    Symbolic links below a data directory are not followed: they can point anywhere.
+
     Args:
         run_as_user (Optional[str]): The user who should own the data directories and files.
             Defaults to current one.
     """
+    if pwd is None or not hasattr(os, "geteuid") or not hasattr(os, "chown"):
+        logger.debug(f"Skipping data directory ownership fix on `{sys.platform}`.")
+        return
+
     config_eos = get_config()
 
     base_dirs = [
@@ -298,7 +386,7 @@ def fix_data_directories_permissions(run_as_user: Optional[str] = None) -> None:
             for name in dirs + files:
                 path = os.path.join(root, name)
                 try:
-                    os.chown(path, uid, gid)
+                    os.chown(path, uid, gid, follow_symlinks=False)
                 except PermissionError as e:
                     error_msg = f"Permission denied while updating ownership of '{path}' to user '{run_as_user}'"
                     logger.error(error_msg)
@@ -312,11 +400,12 @@ def fix_data_directories_permissions(run_as_user: Optional[str] = None) -> None:
             os.chown(base_dir, uid, gid)
         except PermissionError as e:
             error_msg = (
-                f"Permission denied while updating ownership of '{path}' to user '{run_as_user}'"
+                f"Permission denied while updating ownership of '{base_dir}' "
+                f"to user '{run_as_user}'"
             )
             logger.error(error_msg)
         except Exception as e:
-            error_msg = f"Updating ownership failed of '{path}' to user '{run_as_user}': {e}"
+            error_msg = f"Updating ownership failed of '{base_dir}' to user '{run_as_user}': {e}"
             logger.error(error_msg)
 
     if error_msg is None:
@@ -326,15 +415,15 @@ def fix_data_directories_permissions(run_as_user: Optional[str] = None) -> None:
 class ServerCommonSettings(SettingsBaseModel):
     """Server Configuration."""
 
-    host: Optional[str] = Field(
+    host: str = Field(
         default=get_default_host(),
         json_schema_extra={
             "description": "EOS server IP address. Defaults to 127.0.0.1.",
             "examples": ["127.0.0.1", "localhost"],
         },
     )
-    port: Optional[int] = Field(
-        default=8503,
+    port: int = Field(
+        default=get_default_port(),
         json_schema_extra={
             "description": "EOS server IP port number. Defaults to 8503.",
             "examples": [
@@ -349,20 +438,32 @@ class ServerCommonSettings(SettingsBaseModel):
         default=True,
         json_schema_extra={"description": "EOS server to start EOSdash server. Defaults to True."},
     )
-    eosdash_host: Optional[str] = Field(
-        default=None,
+    eosdash_host: str = Field(
+        default=get_default_host(),
         json_schema_extra={
             "description": "EOSdash server IP address. Defaults to EOS server IP address.",
             "examples": ["127.0.0.1", "localhost"],
         },
     )
-    eosdash_port: Optional[int] = Field(
-        default=None,
+    eosdash_port: int = Field(
+        default=get_default_port() + 1,
         json_schema_extra={
-            "description": "EOSdash server IP port number. Defaults to EOS server IP port number + 1.",
+            "description": "EOSdash server IP port number. Defaults to 8504.",
             "examples": [
                 8504,
             ],
+        },
+    )
+    eosdash_public_url: Optional[str] = Field(
+        default=None,
+        json_schema_extra={
+            "description": (
+                "Public EOSdash base URL for redirects and error-page links, including an "
+                "optional proxy path prefix. Set this for reverse proxies or mapped ports; "
+                "it does not change the bind address. Without it, direct access uses the "
+                "request host and EOSdash port. Raw forwarded headers are not used."
+            ),
+            "examples": ["https://energy.example.com/dashboard"],
         },
     )
     eosdash_supervise_interval_sec: int = Field(
@@ -400,21 +501,70 @@ class ServerCommonSettings(SettingsBaseModel):
         },
     )
 
+    @field_validator("eosdash_public_url")
+    @classmethod
+    def validate_eosdash_public_url(cls, value: Optional[str]) -> Optional[str]:
+        """Require an absolute HTTP(S) base URL without credentials or query data."""
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or "?" in value
+            or "#" in value
+            or "\\" in value
+            or any(character.isspace() or ord(character) < 32 for character in value)
+        ):
+            raise ValueError("EOSdash public URL must be an absolute HTTP(S) base URL.")
+        # Accessing port also validates its numeric range.
+        if parsed.port == 0:
+            raise ValueError("EOSdash public URL port must be positive.")
+        return value.rstrip("/")
+
     @field_validator("host", "eosdash_host", mode="before")
     def validate_server_host(cls, value: Optional[str]) -> Optional[str]:
         if isinstance(value, str):
             value = validate_ip_or_hostname(value)
         return value
 
-    @field_validator("port", "eosdash_port")
-    def validate_server_port(cls, value: Optional[int]) -> Optional[int]:
-        if value is not None and not (1024 <= value <= 49151):
+    @field_validator("port", mode="before")
+    def validate_server_port(cls, value: Any) -> int:
+        default_port = get_default_port()
+        if value is None:
+            return default_port
+        value = int(value)
+        if is_home_assistant_addon() and value != default_port:
+            raise ValueError(
+                f"Server port number `{default_port}` for Home Assistant add-on can not be changed."
+            )
+        if not (1024 <= value <= 49151):
             raise ValueError("Server port number must be between 1024 and 49151.")
+        return value
+
+    @field_validator("eosdash_port", mode="before")
+    def validate_eosdash_port(cls, value: Any) -> int:
+        default_port = get_default_port() + 1
+        if value is None:
+            return default_port
+        value = int(value)
+        if is_home_assistant_addon() and value != default_port:
+            raise ValueError(
+                f"EOSdash port number `{default_port}` for Home Assistant add-on can not be changed."
+            )
+        if not (1024 <= value <= 49151):
+            raise ValueError("EOSdash port number must be between 1024 and 49151.")
         return value
 
     @field_validator("run_as_user")
     def validate_user(cls, value: Optional[str]) -> Optional[str]:
         if value is not None:
+            if pwd is None:
+                raise ValueError(f"User privilege switching is not supported on `{sys.platform}`.")
             # Resolve target user info
             try:
                 pw_record = pwd.getpwnam(value)

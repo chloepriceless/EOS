@@ -2,32 +2,48 @@
 
 import asyncio
 import json
+import math
 import os
 import signal
 import subprocess
 import sys
 import traceback
 from contextlib import asynccontextmanager
-from typing import Annotated, Any, AsyncGenerator, Dict, List, Optional, Union
+from enum import Enum
+from typing import (
+    Annotated,
+    Any,
+    AsyncGenerator,
+    Dict,
+    List,
+    Optional,
+    Union,
+    cast,
+)
+from urllib.parse import quote, urlsplit
 
+import pandas as pd
 import psutil
 import uvicorn
-from fastapi import Body, FastAPI
+from fastapi import Body, Depends, FastAPI
 from fastapi import Path as FastapiPath
-from fastapi import Query, Request, status
+from fastapi import Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import HTTPException
 from fastapi.responses import (
-    FileResponse,
     HTMLResponse,
     JSONResponse,
     RedirectResponse,
     Response,
 )
 from loguru import logger
+from pydantic import TypeAdapter, ValidationError
+from pydantic_core import PydanticSerializationError
 
 from akkudoktoreos.config.config import ConfigEOS, SettingsEOS
 from akkudoktoreos.core.cache import CacheFileStore, cache_clear, cache_load, cache_save
 from akkudoktoreos.core.coreabc import (
+    config_initialized,
     get_config,
     get_ems,
     get_measurement,
@@ -35,83 +51,141 @@ from akkudoktoreos.core.coreabc import (
     get_resource_registry,
     singletons_init,
 )
+from akkudoktoreos.core.dataabc import DataImportMixin
 from akkudoktoreos.core.emplan import EnergyManagementPlan, ResourceStatus
-from akkudoktoreos.core.ems import ems_manage_energy
+from akkudoktoreos.core.ems import PredictionUpdateError, ems_manage_energy
 from akkudoktoreos.core.emsettings import EnergyManagementMode
 from akkudoktoreos.core.logging import logging_track_config, read_file_log
 from akkudoktoreos.core.pydantic import (
+    BaseModel,
     PydanticBaseModel,
     PydanticDateTimeData,
     PydanticDateTimeDataFrame,
     PydanticDateTimeSeries,
+    naive_input_timezone,
+)
+from akkudoktoreos.core.types import (
+    BoundaryMode,
+    FillMethod,
+    ResampleMethod,
 )
 from akkudoktoreos.core.version import __version__
-from akkudoktoreos.devices.devices import ResourceKey
-from akkudoktoreos.optimization.genetic.geneticparams import (
-    GeneticOptimizationParameters,
+from akkudoktoreos.devices.devices import DevicesCommonSettings, ResourceKey
+from akkudoktoreos.devices.models.jit import set_cache_folder
+from akkudoktoreos.devices.settings.formersettings import (
+    convert_client_devices,
+    is_former_version,
+    uses_direct_marketing,
 )
-from akkudoktoreos.optimization.genetic.geneticsolution import GeneticSolution
-from akkudoktoreos.optimization.optimization import OptimizationSolution
-from akkudoktoreos.prediction.elecprice import ElecPriceCommonSettings
-from akkudoktoreos.prediction.load import LoadCommonSettings
-from akkudoktoreos.prediction.loadakkudoktor import LoadAkkudoktorCommonSettings
-from akkudoktoreos.prediction.pvforecast import PVForecastCommonSettings
-from akkudoktoreos.server.rest.error import create_error_page
-from akkudoktoreos.server.rest.starteosdash import supervise_eosdash
+from akkudoktoreos.measurement.energy import hourly_energy_to_meter_readings
+from akkudoktoreos.optimization.optimization import (
+    OptimizationCommonSettings,
+    OptimizationSolution,
+    client_optimization_settings,
+)
+from akkudoktoreos.optimization.request import EnergyManagementRunRequest
+from akkudoktoreos.optimization.solutionmodel import Ohmrakel42Solution
+from akkudoktoreos.prediction.elecfeeabc import ElecFeeProvider
+from akkudoktoreos.prediction.elecfeefixed import ElecFeeFixed
+from akkudoktoreos.prediction.elecpriceabc import ElecPriceProvider
+from akkudoktoreos.prediction.predictionabc import PredictionProvider
+from akkudoktoreos.prediction.pvforecastpvlib import _cec_inverters, _cec_modules
+from akkudoktoreos.server.containerhealthcheck import publish_port
+from akkudoktoreos.server.rest.error import (
+    EOSProblem,
+    create_error_page,
+    register_problem_handlers,
+)
+from akkudoktoreos.server.rest.legacyload import legacy_load_forecast
+from akkudoktoreos.server.rest.legacysolution import (
+    Genetic0Solution,
+    HourlySnapshot,
+    LegacyRepresentationError,
+    genetic0_solution,
+    genetic_solution,
+)
+from akkudoktoreos.server.rest.measurement import router as measurement_router
+from akkudoktoreos.server.rest.optimizecompatmodels import (
+    ConfigOptimizationRequest,
+    ConfigOptimizationResponse,
+    HourlyOptimizationRequest,
+    HourlyOptimizationResponse,
+)
+from akkudoktoreos.server.rest.optimizereport import optimization_report
+from akkudoktoreos.server.rest.presence import router as presence_router
+from akkudoktoreos.server.rest.profile import router as profile_router
+from akkudoktoreos.server.rest.pvakkuadaptrest import router as pvadaptive_router
+from akkudoktoreos.server.rest.secrets import (
+    is_masked,
+    is_secret_key,
+    mask_value,
+    redact,
+    strip_masked,
+)
+from akkudoktoreos.server.rest.starteosdash import stop_eosdash, supervise_eosdash
 from akkudoktoreos.server.retentionmanager import RetentionManager
 from akkudoktoreos.server.server import (
-    drop_root_privileges,
     fix_data_directories_permissions,
     get_default_host,
     get_host_ip,
+    switch_user,
     wait_for_port_free,
 )
-from akkudoktoreos.utils.datetimeutil import to_datetime, to_duration
+from akkudoktoreos.thermal.thermalmodels import ThermalPlan
+from akkudoktoreos.utils.datetimeutil import (
+    DateTime,
+    Duration,
+    to_datetime,
+    to_duration,
+)
 
 # ----------------------
 # EOS REST Server
 # ----------------------
 
 
-def save_eos_state() -> None:
+async def save_eos_state() -> None:
     """Save EOS state."""
-    get_resource_registry().save()
-    get_prediction().save()
-    get_measurement().save()
+    await get_prediction().save()
+    await get_measurement().save()
     cache_save()  # keep last
 
 
-def load_eos_state() -> None:
+async def load_eos_state() -> None:
     """Load EOS state."""
     cache_load()  # keep first
-    get_measurement().load()
-    get_prediction().load()
-    get_resource_registry().load()
+    await get_measurement().load()
+    await get_prediction().load()
 
 
 def terminate_eos() -> None:
-    """Gracefully shut down the EOS server process."""
+    """Gracefully shut down the EOS server process.
+
+    Raises the stop signal in this process, so the handler of Uvicorn starts its normal
+    shutdown. On Windows that is ``SIGINT``: a ``CTRL_C_EVENT`` sent with ``os.kill`` to
+    the own process id is not delivered, because Windows only sends it to a whole console.
+    """
     pid = psutil.Process().pid
     if os.name == "nt":
-        os.kill(pid, signal.CTRL_C_EVENT)  # type: ignore[attr-defined,unused-ignore]
+        signal.raise_signal(signal.SIGINT)
     else:
         os.kill(pid, signal.SIGTERM)  # type: ignore[attr-defined,unused-ignore]
 
     logger.info(f"🚀 EOS terminated, PID {pid}")
 
 
-def save_eos_database() -> None:
+async def save_eos_database() -> None:
     """Save EOS database."""
-    get_prediction().save()
-    get_measurement().save()
+    await get_prediction().save()
+    await get_measurement().save()
 
 
-def compact_eos_database() -> None:
+async def compact_eos_database() -> None:
     """Compact EOS database."""
-    get_prediction().db_compact()
-    get_measurement().db_compact()
-    get_prediction().db_vacuum()
-    get_measurement().db_vacuum()
+    await get_prediction().db_compact()
+    await get_measurement().db_compact()
+    await get_prediction().db_vacuum()
+    await get_measurement().db_vacuum()
 
 
 def autosave_config() -> None:
@@ -127,21 +201,36 @@ async def server_shutdown_task() -> None:
     This coroutine performs the following actions:
     1. Ensures the EOS state is saved by calling the save_eos_state function.
     2. Waits for 5 seconds to allow the EOS server to complete any ongoing tasks.
-    3. Gracefully shuts down the current process by sending the appropriate signal.
+    3. Stops the EOSdash subprocess that EOS started.
+    4. Gracefully shuts down the current process by sending the appropriate signal.
 
-    If running on Windows, the CTRL_C_EVENT signal is sent to terminate the process.
-    On other operating systems, the SIGTERM signal is used.
+    On Windows the process raises SIGINT in itself; on other operating systems it sends
+    itself SIGTERM.
 
     Finally, logs a message indicating that the EOS server has been terminated.
+
+    The task then returns: Uvicorn ends the process on the signal. Raising ``SystemExit`` here
+    would leave an exception in the task, logged as "Task exception was never retrieved".
     """
-    save_eos_state()
+    await save_eos_state()
 
     # Give EOS time to finish some work
     await asyncio.sleep(5)
 
+    await stop_eosdash()
     terminate_eos()
 
-    sys.exit(0)
+
+# The event loop holds tasks only weakly. The admin endpoints keep their shutdown task here
+# until it ends, so it is not garbage collected while it waits.
+background_shutdown_tasks: set[asyncio.Task[None]] = set()
+
+
+def start_server_shutdown() -> None:
+    """Start the shutdown of this process in the background and keep the task."""
+    task = asyncio.create_task(server_shutdown_task())
+    background_shutdown_tasks.add(task)
+    task.add_done_callback(background_shutdown_tasks.discard)
 
 
 def config_eos_ready() -> bool:
@@ -162,7 +251,19 @@ def config_eos_ready() -> bool:
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Lifespan manager for the app."""
     # On startup
-    load_eos_state()
+    if not config_initialized():
+        # The worker process of uvicorn's auto-reload (server.reload) imports the
+        # app afresh; run_eos() did not run in this process.
+        setup_eos_config(get_config(init=True))
+    # Keep the compiled optimizer functions in the cache folder. run_eos() handed it over to
+    # the user, who may not be allowed to write next to the source and may have no home.
+    cache_path = get_config().cache.path()
+    set_cache_folder(None if cache_path is None else cache_path / "numba")
+
+    # Create the singletons that do not exist yet; a no-op after run_eos().
+    singletons_init()
+
+    await load_eos_state()
 
     # Prepare the Manager and all task that are handled by the manager
     manager = RetentionManager(
@@ -185,9 +286,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         "save_eos_database", save_eos_database, interval_attr="database/autosave_interval_sec"
     )
     manager.register(
-        "compact_eos_database", save_eos_database, interval_attr="database/compaction_interval_sec"
+        "compact_eos_database",
+        compact_eos_database,
+        interval_attr="database/compaction_interval_sec",
     )
-    manager.register("manage_energy", ems_manage_energy, interval_attr="ems/interval")
+    manager.register(
+        "manage_energy",
+        ems_manage_energy,
+        interval_attr="ems/interval",
+        startup_delay_attr="ems/startup_delay",
+    )
 
     # Start the manager an by this all EOS repeated tasks
     retention_manager_task = asyncio.create_task(manager.run(activation_condition=config_eos_ready))
@@ -200,12 +308,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await asyncio.gather(retention_manager_task, return_exceptions=True)
 
     # On shutdown
-    save_eos_state()
+    await save_eos_state()
+    # Every stop ends here, also the one of the admin endpoints (after server_shutdown_task()).
+    await stop_eosdash()
 
 
 app = FastAPI(
     title="Akkudoktor-EOS",
-    description="This project provides a comprehensive solution for simulating and optimizing an energy system based on renewable energy sources. With a focus on photovoltaic (PV) systems, battery storage (batteries), load management (consumer requirements), heat pumps, electric vehicles, and consideration of electricity price data, this system enables forecasting and optimization of energy flow and costs over a specified period.",
+    description="""This project provides a comprehensive solution for simulating and optimizing an energy system based on renewable energy sources. With a focus on photovoltaic (PV) systems, battery storage (batteries), load management (consumer requirements), heat pumps, electric vehicles, and consideration of electricity price data, this system enables forecasting and optimization of energy flow and costs over a specified period.
+
+## Currency Information
+
+All monetary values in this API are expressed in the locally configured currency of the EOS installation. The system is designed to work with any currency (e.g., EUR, SEK, CHF, USD, GBP, etc.). Each installation uses a single, consistent currency throughout all endpoints and responses.
+
+Values are given in whole currency units, not in hundredth subunits: a value of `0.0003` in an installation configured for Euro means 0.0003 EUR/Wh (i.e. 0.30 EUR/kWh), never cents. The same applies to all totals (e.g. `total_costs` of `1.5` = 1.50 EUR).
+
+Field names containing cost, price, revenue, tariff, or similar monetary terms (e.g., `total_costs`, `electricity_price_per_wh`, `revenue_per_hour`) represent amounts in the configured currency, without explicit currency designation in the field name to maintain currency-neutrality.
+
+## Deprecated Field Names
+
+The compatibility optimization API accepts both English and historically German fields. For backward compatibility the old German field names (e.g. `gesamtlast`, `pv_prognose_wh`, `Gesamtbilanz_Euro`) are still accepted on input and are emitted in responses alongside the English names, marked as deprecated in the schema. They will be removed in a future release — new clients should use the English field names only.
+""",
     summary="Comprehensive solution for simulating and optimizing an energy system based on renewable energy sources",
     version=f"v{__version__}",
     license_info={
@@ -216,8 +339,44 @@ app = FastAPI(
 )
 
 
-class PdfResponse(FileResponse):
-    media_type = "application/pdf"
+# ----------------------
+# Application generic exception handling
+# ----------------------
+
+app.include_router(measurement_router)
+app.include_router(presence_router)
+app.include_router(profile_router)
+app.include_router(pvadaptive_router)
+
+register_problem_handlers(app)
+
+
+# ----------------------
+# Application API
+# ----------------------
+
+
+def _location_timezone() -> str:
+    """Return the time zone of the location, UTC if it has none, never the one of the host."""
+    return get_config().general.timezone or "UTC"
+
+
+def _location_datetime(value: str) -> DateTime:
+    """Return the date time of a request. Without an offset it is a local time of the location."""
+    return to_datetime(value, in_timezone=_location_timezone())
+
+
+async def _naive_times_of_location() -> None:
+    """Let the body of a request give local times of the location, not of the host.
+
+    An asynchronous dependency runs before the body is validated, in the context of the request.
+    """
+    naive_input_timezone.set(_location_timezone())
+
+
+class SeriesProcessing(str, Enum):
+    RAW = "raw"
+    RESAMPLED = "resampled"
 
 
 @app.post("/v1/admin/cache/clear", tags=["admin"])
@@ -233,7 +392,7 @@ def fastapi_admin_cache_clear_post() -> dict:
         cache_clear(clear_all=True)
         data = CacheFileStore().current_store()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on cache clear: {e}")
+        raise EOSProblem(status=400, title="Error on cache clear", detail=str(e), cause=e) from e
     return data
 
 
@@ -250,7 +409,9 @@ def fastapi_admin_cache_clear_expired_post() -> dict:
         cache_clear(clear_all=False)
         data = CacheFileStore().current_store()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on cache clear expired: {e}")
+        raise EOSProblem(
+            status=400, title="Error on cache clear expired", detail=str(e), cause=e
+        ) from e
     return data
 
 
@@ -264,7 +425,7 @@ def fastapi_admin_cache_save_post() -> dict:
     try:
         data = cache_save()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on cache save: {e}")
+        raise EOSProblem(status=400, title="Error on cache save", detail=str(e), cause=e) from e
     return data
 
 
@@ -276,9 +437,9 @@ def fastapi_admin_cache_load_post() -> dict:
         data (dict): The management data that was loaded.
     """
     try:
-        data = cache_save()
+        data = cache_load()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on cache load: {e}")
+        raise EOSProblem(status=400, title="Error on cache load", detail=str(e), cause=e) from e
     return data
 
 
@@ -292,12 +453,14 @@ def fastapi_admin_cache_get() -> dict:
     try:
         data = CacheFileStore().current_store()
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on cache data retrieval: {e}")
+        raise EOSProblem(
+            status=400, title="Error on cache data retrieval", detail=str(e), cause=e
+        ) from e
     return data
 
 
 @app.get("/v1/admin/database/stats", tags=["admin"])
-def fastapi_admin_database_stats_get() -> dict:
+async def fastapi_admin_database_stats_get() -> dict:
     """Get statistics from database.
 
     Returns:
@@ -306,18 +469,37 @@ def fastapi_admin_database_stats_get() -> dict:
     data = {}
     try:
         # Get the stats
-        data[get_measurement().db_namespace()] = get_measurement().db_get_stats()
-        data[get_prediction().__class__.__name__] = get_prediction().db_get_stats()
+        data[get_measurement().db_namespace()] = await get_measurement().db_get_stats()
+        data[get_prediction().__class__.__name__] = await get_prediction().db_get_stats()
     except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        raise HTTPException(
-            status_code=400, detail=f"Error on database statistic retrieval:\n{e}\n{trace}"
-        )
+        raise EOSProblem(
+            status=400, title="Error on database statistic retrieval", detail=str(e), cause=e
+        ) from e
+    return data
+
+
+@app.post("/v1/admin/database/save", tags=["admin"])
+async def fastapi_admin_database_save_post() -> dict:
+    """Save in memory data to database.
+
+    Returns:
+        data (dict): The database stats after saving the records.
+    """
+    data = {}
+    try:
+        if not await get_measurement().save():
+            raise RuntimeError("The measurements could not be saved, see the log.")
+        await get_prediction().save()
+        # Get the stats
+        data[get_measurement().db_namespace()] = await get_measurement().db_get_stats()
+        data[get_prediction().__class__.__name__] = await get_prediction().db_get_stats()
+    except Exception as e:
+        raise EOSProblem(status=400, title="Error on database save", detail=str(e), cause=e) from e
     return data
 
 
 @app.post("/v1/admin/database/vacuum", tags=["admin"])
-def fastapi_admin_database_vacuum_post() -> dict:
+async def fastapi_admin_database_vacuum_post() -> dict:
     """Remove old records from database.
 
     Returns:
@@ -325,14 +507,17 @@ def fastapi_admin_database_vacuum_post() -> dict:
     """
     data = {}
     try:
-        get_measurement().db_vacuum()
-        get_prediction().db_vacuum()
+        await get_measurement().db_vacuum()
+        await get_prediction().db_vacuum()
         # Get the stats
-        data[get_measurement().db_namespace()] = get_measurement().db_get_stats()
-        data[get_prediction().__class__.__name__] = get_prediction().db_get_stats()
+        measuremet_stats = await get_measurement().db_get_stats()
+        data[get_measurement().db_namespace()] = measuremet_stats
+        prediction_stats = await get_prediction().db_get_stats()
+        data[get_prediction().__class__.__name__] = prediction_stats
     except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        raise HTTPException(status_code=400, detail=f"Error on database vacuum: {e}\n{trace}")
+        raise EOSProblem(
+            status=400, title="Error on database vacuum", detail=str(e), cause=e
+        ) from e
     return data
 
 
@@ -342,7 +527,7 @@ async def fastapi_admin_server_restart_post() -> dict:
 
     Restart EOS properly by starting a new instance before exiting the old one.
     """
-    save_eos_state()
+    await save_eos_state()
 
     # Start a new EOS (Uvicorn) process
     logger.info("🔄 Restarting EOS...")
@@ -384,7 +569,7 @@ async def fastapi_admin_server_restart_post() -> dict:
     logger.info(f"🚀 EOS restarted, PID {new_process.pid}")
 
     # Gracefully shut down this process.
-    asyncio.create_task(server_shutdown_task())
+    start_server_shutdown()
 
     # Will be executed because shutdown is delegated to async coroutine
     return {
@@ -399,7 +584,7 @@ async def fastapi_admin_server_shutdown_post() -> dict:
     logger.info("🔄 Stopping EOS...")
 
     # Gracefully shut down this process.
-    asyncio.create_task(server_shutdown_task())
+    start_server_shutdown()
 
     # Will be executed because shutdown is delegated to async coroutine
     return {
@@ -408,37 +593,74 @@ async def fastapi_admin_server_shutdown_post() -> dict:
     }
 
 
+# Start of this server process. A client that pushes data to EOS (forecasts,
+# configuration) has to notice a restart and push again. The pid cannot tell:
+# in a container the server is always pid 1.
+SERVER_STARTED_AT = to_datetime(as_string=True)
+
+
 @app.get("/v1/health", tags=["health"])
 def fastapi_health_get():  # type: ignore
     """Health check endpoint to verify that the EOS server is alive."""
+    last_run_datetime = get_ems().last_run_datetime
     return JSONResponse(
         {
             "status": "alive",
             "pid": psutil.Process().pid,
+            "started_at": SERVER_STARTED_AT,
             "version": __version__,
             "energy-management": {
                 "start_datetime": to_datetime(get_ems().start_datetime, as_string=True),
-                "last_run_datetime": to_datetime(get_ems().last_run_datetime, as_string=True),
+                "last_run_datetime": (
+                    to_datetime(last_run_datetime, as_string=True)
+                    if last_run_datetime is not None
+                    else None
+                ),
             },
         }
     )
 
 
-@app.post("/v1/config/reset", tags=["config"])
-def fastapi_config_reset_post() -> ConfigEOS:
+def _config_response() -> JSONResponse:
+    """Current configuration with all secrets masked."""
+    return JSONResponse(redact(jsonable_encoder(get_config())))
+
+
+def _config_value_response(path: str, value: Any) -> JSONResponse:
+    """Value of a configuration path with all secrets masked."""
+    encoded = jsonable_encoder(value)
+    key = path.strip("/").rsplit("/", 1)[-1]
+    if is_secret_key(key) and not isinstance(encoded, (dict, list)):
+        return JSONResponse(mask_value(key, encoded))
+    return JSONResponse(redact(encoded))
+
+
+def _config_update_error(exc: Exception, path: str = "") -> EOSProblem:
+    """Report validation failures without including rejected configuration input."""
+    validation = exc if isinstance(exc, ValidationError) else exc.__cause__
+    if isinstance(validation, ValidationError):
+        detail = "\n".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+            for error in validation.errors(include_input=False, include_context=False)
+        )
+    else:
+        detail = str(exc)
+    return EOSProblem(
+        status=400,
+        title="Error on update of configuration",
+        detail=f"{path}: {detail}" if path else detail,
+    )
+
+
+@app.post("/v1/config/reset", tags=["config"], response_model=ConfigEOS)
+def fastapi_config_reset_post() -> JSONResponse:
     """Reset the configuration to the EOS configuration file.
 
     Returns:
         configuration (ConfigEOS): The current configuration after update.
     """
-    try:
-        get_config().reset_settings()
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Cannot reset configuration: {e}",
-        )
-    return get_config()
+    get_config().reset_settings()
+    return _config_response()
 
 
 @app.get("/v1/config/backup", tags=["config"])
@@ -448,72 +670,65 @@ def fastapi_config_backup_get() -> dict[str, dict[str, Any]]:
     Returns:
         dict[str, dict[str, Any]]: Mapping of backup identifiers to metadata.
     """
-    try:
-        result = get_config().list_backups()
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not list configuration backups: {e}",
-        )
-    return result
+    return get_config().list_backups()
 
 
-@app.put("/v1/config/revert", tags=["config"])
+@app.put("/v1/config/revert", tags=["config"], response_model=ConfigEOS)
 def fastapi_config_revert_put(
     backup_id: str = Query(..., description="EOS configuration backup ID."),
-) -> ConfigEOS:
+) -> JSONResponse:
     """Revert the configuration to a EOS configuration backup.
 
     Returns:
         configuration (ConfigEOS): The current configuration after revert.
     """
-    try:
-        get_config().revert_settings(backup_id)
-        return get_config()
-    except Exception as e:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Error on reverting of configuration: {e}",
-        )
+    get_config().revert_settings(backup_id)
+    return _config_response()
 
 
-@app.put("/v1/config/file", tags=["config"])
-def fastapi_config_file_put() -> ConfigEOS:
+@app.put("/v1/config/file", tags=["config"], response_model=ConfigEOS)
+def fastapi_config_file_put() -> JSONResponse:
     """Save the current configuration to the EOS configuration file.
 
     Returns:
         configuration (ConfigEOS): The current configuration that was saved.
     """
-    try:
-        get_config().to_config_file()
-        return get_config()
-    except:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Cannot save configuration to file '{get_config().config_file_path}'.",
-        )
+    if (reason := get_config().planning_block()) is not None:
+        raise EOSProblem(status=409, title="Configuration not saved", detail=reason)
+    get_config().to_config_file()
+    return _config_response()
 
 
-@app.get("/v1/config", tags=["config"])
-def fastapi_config_get() -> ConfigEOS:
-    """Get the current configuration.
+@app.get("/v1/config", tags=["config"], response_model=ConfigEOS)
+def fastapi_config_get() -> JSONResponse:
+    """Get the current configuration with credentials masked as ``***``.
 
     Returns:
         configuration (ConfigEOS): The current configuration.
     """
+    return _config_response()
+
+
+async def _request_json(request: Request) -> Any:
+    """Return the body of a request, with the fields its model does not know.
+
+    None if it is not JSON, e.g. empty: the validation of the model then refuses the request.
+    """
     try:
-        return get_config()
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on configuration retrieval: {e}")
+        return await request.json()
+    except ValueError:
+        return None
 
 
-@app.put("/v1/config", tags=["config"])
-def fastapi_config_put(settings: SettingsEOS) -> ConfigEOS:
+@app.put("/v1/config", tags=["config"], response_model=ConfigEOS)
+def fastapi_config_put(
+    settings: SettingsEOS, body: Annotated[Any, Depends(_request_json)]
+) -> JSONResponse:
     """Update the current config with the provided settings.
 
     Note that for any setting value that is None or unset, the configuration will fall back to
     values from other sources such as environment variables, the EOS configuration file, or default
-    values.
+    values. Writing back a masked credential preserves its current value and source.
 
     Args:
         settings (SettingsEOS): The settings to write into the current settings.
@@ -522,13 +737,30 @@ def fastapi_config_put(settings: SettingsEOS) -> ConfigEOS:
         configuration (ConfigEOS): The current configuration after the write.
     """
     try:
-        get_config().merge_settings(settings)
-        return get_config()
+        config = get_config()
+        if isinstance(devices := body.get("devices"), dict):
+            converted = convert_client_devices(
+                devices,
+                config.devices,
+                former_version=is_former_version(body),
+                direct_marketing=uses_direct_marketing(body, config.feedintariff),
+            )
+            if converted is not devices:
+                settings.devices = DevicesCommonSettings.model_validate(converted)
+        if settings.optimization and isinstance(body.get("optimization"), dict):
+            settings.optimization = OptimizationCommonSettings.model_validate(
+                client_optimization_settings(body["optimization"])
+            )
+        update = settings.model_dump(
+            exclude_none=True, exclude_unset=True, exclude_computed_fields=True
+        )
+        config.merge_settings_from_dict(strip_masked(update))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Error on update of configuration: {e}")
+        raise _config_update_error(e) from e
+    return _config_response()
 
 
-@app.put("/v1/config/{path:path}", tags=["config"])
+@app.put("/v1/config/{path:path}", tags=["config"], response_model=ConfigEOS)
 def fastapi_config_put_key(
     path: str = FastapiPath(
         ..., description="The nested path to the configuration key (e.g., general/latitude)."
@@ -536,7 +768,7 @@ def fastapi_config_put_key(
     value: Optional[Any] = Body(
         None, description="The value to assign to the specified configuration path (can be None)."
     ),
-) -> ConfigEOS:
+) -> JSONResponse:
     """Update a nested key or index in the config model.
 
     Args:
@@ -547,14 +779,20 @@ def fastapi_config_put_key(
         configuration (ConfigEOS): The current configuration after the update.
     """
     try:
-        get_config().set_nested_value(path, value)
-        return get_config()
+        config = get_config()
+        keys = path.strip("/").split("/")
+        if is_secret_key(keys[-1]) and is_masked(keys[-1], value):
+            config.get_nested_value(path)
+        elif isinstance(value, dict) and (update := strip_masked(value)) != value:
+            # Merge only the submitted changes so the masked values keep their original sources.
+            for key in reversed(keys):
+                update = {key: update}
+            config.merge_settings_from_dict(update)
+        else:
+            config.set_nested_value(path, value)
     except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        raise HTTPException(
-            status_code=400,
-            detail=f"Error on update of configuration '{path}','{value}':\n{e}\n{trace}",
-        )
+        raise _config_update_error(e, path) from e
+    return _config_response()
 
 
 @app.get("/v1/config/{path:path}", tags=["config"])
@@ -563,7 +801,7 @@ def fastapi_config_get_key(
         ..., description="The nested path to the configuration key (e.g., general/latitude)."
     ),
 ) -> Response:
-    """Get the value of a nested key or index in the config model.
+    """Get the value of a nested key or index with credentials masked as ``***``.
 
     Args:
         path (str): The nested path to the key (e.g., "general/latitude" or "optimize/nested_list/0").
@@ -572,26 +810,41 @@ def fastapi_config_get_key(
         value (Any): The value of the selected nested key.
     """
     try:
-        return get_config().get_nested_value(path)
-    except IndexError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        return _config_value_response(path, get_config().get_nested_value(path))
     except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise EOSProblem(
+            status=404,
+            title="Error on config value retrieval",
+            detail=f"{str(e)},'{path}', ",
+            cause=e,
+        ) from e
     except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise EOSProblem(
+            status=400,
+            title="Error on config value retrieval",
+            detail=f"{str(e)},'{path}', ",
+            cause=e,
+        ) from e
 
 
+# Synchronous on purpose: FastAPI runs it in a worker thread, so reading a large log file does
+# not block the event loop.
 @app.get("/v1/logging/log", tags=["logging"])
-async def fastapi_logging_get_log(
+def fastapi_logging_get_log(
     limit: int = Query(100, description="Maximum number of log entries to return."),
     level: Optional[str] = Query(None, description="Filter by log level (e.g., INFO, ERROR)."),
     contains: Optional[str] = Query(None, description="Filter logs containing this substring."),
-    regex: Optional[str] = Query(None, description="Filter logs by matching regex in message."),
     from_time: Optional[str] = Query(
-        None, description="Start time (ISO format) for filtering logs."
+        None,
+        description="Start time (ISO 8601). Without UTC offset: location's time zone.",
     ),
-    to_time: Optional[str] = Query(None, description="End time (ISO format) for filtering logs."),
-    tail: bool = Query(False, description="If True, returns the most recent lines (tail mode)."),
+    to_time: Optional[str] = Query(
+        None,
+        description="End time (ISO 8601). Without UTC offset: location's time zone.",
+    ),
+    tail: bool = Query(
+        False, description="If True, returns the most recent matching entries (tail mode)."
+    ),
 ) -> JSONResponse:
     """Get structured log entries from the EOS log file.
 
@@ -602,29 +855,42 @@ async def fastapi_logging_get_log(
         limit (int): Maximum number of entries to return.
         level (Optional[str]): Filter logs by severity level (e.g., DEBUG, INFO).
         contains (Optional[str]): Return only logs that include this string in the message.
-        regex (Optional[str]): Return logs that match this regular expression in the message.
         from_time (Optional[str]): ISO 8601 timestamp to filter logs not older than this.
+            Without a UTC offset, the time is in the location's time zone (UTC without location).
         to_time (Optional[str]): ISO 8601 timestamp to filter logs not newer than this.
-        tail (bool): If True, fetch the most recent log entries (like `tail`).
+            Without a UTC offset, the time is in the location's time zone (UTC without location).
+        tail (bool): If True, fetch the most recent matching entries (like `tail`).
 
     Returns:
         JSONResponse: A JSON list of log entries.
     """
     log_path = get_config().logging.file_path
     try:
+        if log_path is None:
+            raise ValueError("Log file path is not configured")
         logs = read_file_log(
             log_path=log_path,
             limit=limit,
             level=level,
             contains=contains,
-            regex=regex,
             from_time=from_time,
             to_time=to_time,
             tail=tail,
+            timezone=get_config().general.timezone,
         )
         return JSONResponse(content=logs)
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+    except FileNotFoundError as e:
+        raise EOSProblem(
+            status=404,
+            title="Log file not found",
+            detail=str(e),
+        ) from e
+    except ValueError as e:
+        raise EOSProblem(
+            status=400,
+            title="Error on log retrieval",
+            detail=str(e),
+        ) from e
 
 
 @app.get("/v1/resource/status", tags=["resource"])
@@ -673,142 +939,393 @@ def fastapi_devices_status_put(
 
 @app.get("/v1/measurement/keys", tags=["measurement"])
 def fastapi_measurement_keys_get() -> list[str]:
-    try:
-        """Get a list of available measurement keys."""
-        return sorted(get_measurement().record_keys)
-    except Exception as e:
-        # Log unexpected errors
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception("Unexpected error retieving measurement keys")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
-        )
+    """Get a list of available measurement keys."""
+    return sorted(get_measurement().record_keys)
 
 
 @app.get("/v1/measurement/series", tags=["measurement"])
-def fastapi_measurement_series_get(
+async def fastapi_measurement_series_get(
     key: Annotated[str, Query(description="Measurement key.")],
+    start_datetime: Annotated[
+        Optional[str],
+        Query(description="Starting datetime (inclusive)."),
+    ] = None,
+    end_datetime: Annotated[
+        Optional[str],
+        Query(description="Ending datetime (exclusive)."),
+    ] = None,
+    interval: Annotated[
+        Optional[str],
+        Query(description="Time duration for each interval. Defaults to 1 hour."),
+    ] = None,
+    fill_method: Annotated[
+        Optional[FillMethod],
+        Query(description="Method to handle missing values during resampling."),
+    ] = None,
+    resample_method: Annotated[
+        ResampleMethod,
+        Query(description="Method used to aggregate values within a resampling interval."),
+    ] = "mean",
+    dropna: Annotated[
+        bool,
+        Query(description="Drop NAN/ None values before processing."),
+    ] = True,
+    boundary: Annotated[
+        BoundaryMode,
+        Query(description="Resampling boundary mode."),
+    ] = "context",
+    align_to_interval: Annotated[
+        bool,
+        Query(
+            description="Snap resample origin to the nearest UTC epoch-aligned boundary of interval."
+        ),
+    ] = False,
+    processing: Annotated[
+        SeriesProcessing,
+        Query(
+            description="Processing mode. 'raw' returns original measurement data without resampling or filling."
+        ),
+    ] = SeriesProcessing.RAW,
 ) -> PydanticDateTimeSeries:
-    """Get the measurements of given key as series."""
-    try:
-        if key not in get_measurement().record_keys:
-            raise HTTPException(status_code=404, detail=f"Key '{key}' is not available.")
-        pdseries = get_measurement().key_to_series(key=key)
-        return PydanticDateTimeSeries.from_series(pdseries)
-    except HTTPException:
-        # Re-raise HTTP exceptions
-        raise
-    except Exception as e:
-        # Log unexpected errors
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception(f"Unexpected error retieving measurement: {key}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
+    """Get measurements for given key within given date range as series.
+
+    Args:
+        key (str): Measurement key
+        start_datetime (Optional[str]): Starting datetime (inclusive).
+            Defaults to datetime of first measurement.
+        end_datetime (Optional[str]: Ending datetime (exclusive).
+            Defaults to datetime after latest measurement.
+        interval (Optional[str]): Time duration for each interval.
+            Defaults to 1 hour.
+        fill_method (str): Method to handle missing values during resampling.
+
+            - 'linear': Linearly interpolate missing values (for numeric data only).
+            - 'time': Interpolate missing values (for numeric data only).
+            - 'ffill': Forward fill missing values.
+            - 'bfill': Backward fill missing values.
+            - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+        resample_method (str):
+            Method used to aggregate values within a resampling interval.
+
+            - "first": Use the first value in each interval.
+            - "mean": Compute the arithmetic mean of all samples in each interval.
+            - "interval_mean": Compute the time-weighted mean assuming each
+                value remains valid until the next timestamp (piecewise-constant
+                signal).
+
+        dropna: (bool): Whether to drop NAN/ None values before processing.
+            Defaults to True.
+        boundary (Literal["strict", "context"]): resampling boundary
+            "strict"  → only values inside [start, end)
+            "context" → include one value before and after for proper resampling
+        align_to_interval (bool): When True, snap the resample origin to the nearest
+            UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+            that bucket timestamps always fall on wall-clock-round times regardless of
+            when ``start_datetime`` falls:
+
+            - 15-minute interval → buckets on :00, :15, :30, :45
+            - 1-hour interval    → buckets on the hour
+
+            When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+            no start is given), preserving the existing behaviour where buckets are
+            aligned to the query window rather than the clock.
+
+            Set to True when storing compacted records back to the database so that the
+            resulting timestamps are predictable and human-readable.  Leave False for
+            forecast or reporting queries where alignment to the exact query window is
+            more important than clock-round boundaries.
+        processing (SeriesProcessing):
+            Processing mode for the returned series.
+
+            - ``SeriesProcessing.RESAMPLED``: Return a processed series.
+                Measurements are first filtered by ``start_datetime``,
+                ``end_datetime``, and ``dropna``, then resampled according to
+                ``interval`` and ``resample_method``, and finally missing values
+                are filled using ``fill_method``.
+            - ``SeriesProcessing.RAW``: Return the original measurement series.
+                Measurements are filtered by ``start_datetime``,
+                ``end_datetime``, and ``dropna`` only. No resampling or filling is
+                performed, and ``interval``, ``fill_method``,
+                ``resample_method``, ``boundary``, and
+                ``align_to_interval`` are ignored.
+
+            Defaults to ``SeriesProcessing.RAW``.
+
+    Returns:
+        Series
+    """
+    if key not in get_measurement().record_keys:
+        raise EOSProblem(
+            status=404,
+            title="Measurement series retrieval failed",
+            detail=f"Key '{key}' not found in measurementss",
         )
+
+    try:
+        if processing == SeriesProcessing.RAW:
+            pdseries = await get_measurement().key_to_raw_series(
+                key=key,
+                start_datetime=_location_datetime(start_datetime)
+                if start_datetime is not None
+                else None,
+                end_datetime=_location_datetime(end_datetime) if end_datetime is not None else None,
+                dropna=dropna,
+            )
+        else:
+            pdseries = await get_measurement().key_to_series(
+                key=key,
+                start_datetime=_location_datetime(start_datetime)
+                if start_datetime is not None
+                else None,
+                end_datetime=_location_datetime(end_datetime) if end_datetime is not None else None,
+                interval=to_duration(interval) if interval is not None else None,
+                fill_method=fill_method,
+                resample_method=resample_method,
+                dropna=dropna,
+                boundary=boundary,
+                align_to_interval=align_to_interval,
+            )
+        return PydanticDateTimeSeries.from_series(pdseries)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Measurement series retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement series retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+    return PydanticDateTimeSeries.from_series(pdseries)
 
 
 @app.put("/v1/measurement/value", tags=["measurement"])
-def fastapi_measurement_value_put(
+async def fastapi_measurement_value_put(
     datetime: Annotated[str, Query(description="Datetime.")],
     key: Annotated[str, Query(description="Measurement key.")],
     value: Union[float | str],
 ) -> PydanticDateTimeSeries:
     """Merge the measurement of given key and value into EOS measurements at given datetime."""
-    try:
-        if isinstance(value, str):
-            try:
-                value = float(value)
-            except ValueError:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Value '{value}' cannot be converted to float",
-                )
-
-        if key not in get_measurement().record_keys:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Key '{key}' not found in measurements",
-            )
-
+    if isinstance(value, str):
         try:
-            dt = to_datetime(datetime)
+            value = float(value)
         except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid datetime '{datetime}': {e}",
-            )
+            raise EOSProblem(
+                status=400,
+                title="Measurement value merge failed",
+                detail=f"Value '{value}' cannot be converted to float",
+                cause=e,
+            ) from e
 
-        get_measurement().update_value(dt, key, value)
-        pdseries = get_measurement().key_to_series(key=key)
-        return PydanticDateTimeSeries.from_series(pdseries)
-    except HTTPException:
-        raise
-    except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception(f"Unexpected error updating measurement: {datetime}, {key}, {value}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
+    if key not in get_measurement().record_keys:
+        raise EOSProblem(
+            status=404,
+            title="Measurement value merge failed",
+            detail=f"Key '{key}' not found in measurements",
         )
 
+    try:
+        dt = _location_datetime(datetime)
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value merge failed",
+            detail=f"Invalid datetime '{datetime}'",
+            cause=e,
+        ) from e
 
-@app.put("/v1/measurement/series", tags=["measurement"])
-def fastapi_measurement_series_put(
+    try:
+        await get_measurement().update_value(dt, key, value)
+        pdseries = await get_measurement().key_to_raw_series(key=key)
+    except KeyError as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+    return PydanticDateTimeSeries.from_series(pdseries)
+
+
+@app.put(
+    "/v1/measurement/series",
+    tags=["measurement"],
+    dependencies=[Depends(_naive_times_of_location)],
+)
+async def fastapi_measurement_series_put(
     key: Annotated[str, Query(description="Measurement key.")], series: PydanticDateTimeSeries
 ) -> PydanticDateTimeSeries:
     """Merge measurement given as series into given key."""
-    try:
-        if key not in get_measurement().record_keys:
-            raise HTTPException(status_code=404, detail=f"Key '{key}' is not available.")
-        pdseries = series.to_series()  # make pandas series from PydanticDateTimeSeries
-        get_measurement().key_from_series(key=key, series=pdseries)
-        pdseries = get_measurement().key_to_series(key=key)
-        return PydanticDateTimeSeries.from_series(pdseries)
-    except HTTPException:
-        # Re-raise HTTP exceptions
-        raise
-    except Exception as e:
-        # Log unexpected errors
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception(f"Unexpected error updating measurement: {key}, {series}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
+    if key not in get_measurement().record_keys:
+        raise EOSProblem(
+            status=404,
+            title="Measurement series merge failed",
+            detail=f"Key '{key}' not found in measurements",
         )
 
+    try:
+        pdseries = await asyncio.to_thread(series.to_series)
+        await get_measurement().key_from_series(key=key, series=pdseries)
+        pdseries = await get_measurement().key_to_raw_series(key=key)
+        # Render the detached snapshot without blocking the server's event loop.
+        return await asyncio.to_thread(PydanticDateTimeSeries.from_series, pdseries)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Measurement series merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement series merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
-@app.put("/v1/measurement/dataframe", tags=["measurement"])
-def fastapi_measurement_dataframe_put(data: PydanticDateTimeDataFrame) -> None:
+
+@app.put(
+    "/v1/measurement/dataframe",
+    tags=["measurement"],
+    dependencies=[Depends(_naive_times_of_location)],
+)
+async def fastapi_measurement_dataframe_put(data: PydanticDateTimeDataFrame) -> None:
     """Merge the measurement data given as dataframe into EOS measurements."""
     try:
         dataframe = data.to_dataframe()
-        get_measurement().import_from_dataframe(dataframe)
     except Exception as e:
-        # Log unexpected errors
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception(f"Unexpected error updating measurement: {data}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
-        )
+        raise EOSProblem(
+            status=400,
+            title="Measurement dataframe merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+    try:
+        await get_measurement().import_from_dataframe(dataframe)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Measurement dataframe merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement dataframe merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
 
-@app.put("/v1/measurement/data", tags=["measurement"])
-def fastapi_measurement_data_put(data: PydanticDateTimeData) -> None:
+@app.put(
+    "/v1/measurement/data",
+    tags=["measurement"],
+    dependencies=[Depends(_naive_times_of_location)],
+)
+async def fastapi_measurement_data_put(data: PydanticDateTimeData) -> None:
     """Merge the measurement data given as datetime data into EOS measurements."""
     try:
         datetimedata = data.to_dict()
-        get_measurement().import_from_dict(datetimedata)
     except Exception as e:
-        # Log unexpected errors
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        logger.exception(f"Unexpected error updating measurement: {data}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error:\n{e}\n{trace}",
+        raise EOSProblem(
+            status=400,
+            title="Measurement data merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+    try:
+        await get_measurement().import_from_dict(datetimedata)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Measurement data merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement data merge failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+
+@app.delete("/v1/measurement/range", tags=["measurement"])
+async def fastapi_measurement_range_delete(
+    key: Annotated[str, Query(description="Measurement key.")],
+    start_datetime: Annotated[Optional[str], Query(description="Start datetime.")] = None,
+    end_datetime: Annotated[Optional[str], Query(description="End datetime.")] = None,
+) -> PydanticDateTimeSeries:
+    """Delete measurement values for a key within a datetime range."""
+    if key not in get_measurement().record_keys:
+        raise EOSProblem(
+            status=404,
+            title="Measurement value delete range failed",
+            detail=f"Key '{key}' not found in measurements",
         )
+
+    try:
+        start_dt = _location_datetime(start_datetime) if start_datetime else None
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value delete range failed",
+            detail=f"Invalid start datetime '{start_datetime}'",
+            cause=e,
+        ) from e
+
+    try:
+        end_dt = _location_datetime(end_datetime) if end_datetime else None
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value delete range failed",
+            detail=f"Invalid end datetime '{end_datetime}'",
+            cause=e,
+        ) from e
+
+    try:
+        await get_measurement().key_delete_by_datetime(
+            key=key,
+            start_datetime=start_dt,
+            end_datetime=end_dt,
+        )
+
+        pdseries = await get_measurement().key_to_raw_series(key=key)
+        return PydanticDateTimeSeries.from_series(pdseries)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Measurement value delete range failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Measurement value delete range failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
 
 @app.get("/v1/prediction/providers", tags=["prediction"])
@@ -838,7 +1355,7 @@ def fastapi_prediction_keys_get() -> list[str]:
 
 
 @app.get("/v1/prediction/series", tags=["prediction"])
-def fastapi_prediction_series_get(
+async def fastapi_prediction_series_get(
     key: Annotated[str, Query(description="Prediction key.")],
     start_datetime: Annotated[
         Optional[str],
@@ -848,6 +1365,38 @@ def fastapi_prediction_series_get(
         Optional[str],
         Query(description="Ending datetime (exclusive)."),
     ] = None,
+    interval: Annotated[
+        Optional[str],
+        Query(description="Time duration for each interval. Defaults to 1 hour."),
+    ] = None,
+    fill_method: Annotated[
+        Optional[FillMethod],
+        Query(description="Method to handle missing values during resampling."),
+    ] = None,
+    resample_method: Annotated[
+        ResampleMethod,
+        Query(description="Method used to aggregate values within a resampling interval."),
+    ] = "mean",
+    dropna: Annotated[
+        bool,
+        Query(description="Drop NAN/ None values before processing."),
+    ] = True,
+    boundary: Annotated[
+        BoundaryMode,
+        Query(description="Resampling boundary mode."),
+    ] = "context",
+    align_to_interval: Annotated[
+        bool,
+        Query(
+            description="Snap resample origin to the nearest UTC epoch-aligned boundary of interval."
+        ),
+    ] = False,
+    processing: Annotated[
+        SeriesProcessing,
+        Query(
+            description="Processing mode. 'raw' returns original measurement data without resampling or filling."
+        ),
+    ] = SeriesProcessing.RAW,
 ) -> PydanticDateTimeSeries:
     """Get prediction for given key within given date range as series.
 
@@ -857,25 +1406,154 @@ def fastapi_prediction_series_get(
             Defaults to start datetime of latest prediction.
         end_datetime (Optional[str]: Ending datetime (exclusive).
             Defaults to end datetime of latest prediction.
+        interval (Optional[str]): Time duration for each interval.
+            Defaults to 1 hour.
+        fill_method (str): Method to handle missing values during resampling.
+
+            - 'linear': Linearly interpolate missing values (for numeric data only).
+            - 'time': Interpolate missing values (for numeric data only).
+            - 'ffill': Forward fill missing values.
+            - 'bfill': Backward fill missing values.
+            - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+        resample_method (str):
+            Method used to aggregate values within a resampling interval.
+
+            - "first": Use the first value in each interval.
+            - "mean": Compute the arithmetic mean of all samples in each interval.
+            - "interval_mean": Compute the time-weighted mean assuming each
+                value remains valid until the next timestamp (piecewise-constant
+                signal).
+
+        dropna: (bool): Whether to drop NAN/ None values before processing.
+            Defaults to True.
+        boundary (Literal["strict", "context"]): resampling boundary
+            "strict"  → only values inside [start, end)
+            "context" → include one value before and after for proper resampling
+        align_to_interval (bool): When True, snap the resample origin to the nearest
+            UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+            that bucket timestamps always fall on wall-clock-round times regardless of
+            when ``start_datetime`` falls:
+
+            - 15-minute interval → buckets on :00, :15, :30, :45
+            - 1-hour interval    → buckets on the hour
+
+            When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+            no start is given), preserving the existing behaviour where buckets are
+            aligned to the query window rather than the clock.
+
+            Set to True when storing compacted records back to the database so that the
+            resulting timestamps are predictable and human-readable.  Leave False for
+            forecast or reporting queries where alignment to the exact query window is
+            more important than clock-round boundaries.
+        processing (SeriesProcessing):
+            Processing mode for the returned series.
+
+            - ``SeriesProcessing.RESAMPLED``: Return a processed series.
+                Measurements are first filtered by ``start_datetime``,
+                ``end_datetime``, and ``dropna``, then resampled according to
+                ``interval`` and ``resample_method``, and finally missing values
+                are filled using ``fill_method``.
+            - ``SeriesProcessing.RAW``: Return the original measurement series.
+                Measurements are filtered by ``start_datetime``,
+                ``end_datetime``, and ``dropna`` only. No resampling or filling is
+                performed, and ``interval``, ``fill_method``,
+                ``resample_method``, ``boundary``, and
+                ``align_to_interval`` are ignored.
+
+            Defaults to ``SeriesProcessing.RAW``.
+
+    Returns:
+        Array
     """
+    resolved_end_datetime: DateTime | None
+    resolved_interval: Duration
+    resolved_start_datetime: DateTime | None
     if key not in get_prediction().record_keys:
-        raise HTTPException(status_code=404, detail=f"Key '{key}' is not available.")
+        raise EOSProblem(
+            status=404,
+            title="Prediction datetime range series retrieval failed",
+            detail=f"Key '{key}' not found in predictions",
+        )
+
     if start_datetime is None:
-        start_datetime = get_prediction().ems_start_datetime
+        resolved_start_datetime = get_prediction().ems_start_datetime
     else:
-        start_datetime = to_datetime(start_datetime)
+        try:
+            resolved_start_datetime = _location_datetime(start_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction datetime range series retrieval failed",
+                detail=f"Invalid start datetime '{start_datetime}'",
+                cause=e,
+            ) from e
+
     if end_datetime is None:
-        end_datetime = get_prediction().end_datetime
+        resolved_end_datetime = get_prediction().end_datetime
     else:
-        end_datetime = to_datetime(end_datetime)
-    pdseries = get_prediction().key_to_series(
-        key=key, start_datetime=start_datetime, end_datetime=end_datetime
-    )
-    return PydanticDateTimeSeries.from_series(pdseries)
+        try:
+            resolved_end_datetime = _location_datetime(end_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction datetime range series retrieval failed",
+                detail=f"Invalid end datetime '{end_datetime}'",
+                cause=e,
+            ) from e
+
+    if interval is None:
+        resolved_interval = to_duration("1 hour")
+    else:
+        try:
+            resolved_interval = to_duration(interval)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction datetime range series retrieval failed",
+                detail=f"Invalid interval '{interval}'",
+                cause=e,
+            ) from e
+
+    try:
+        if processing == SeriesProcessing.RAW:
+            pdseries = await get_prediction().key_to_raw_series(
+                key=key,
+                start_datetime=resolved_start_datetime,
+                end_datetime=resolved_end_datetime,
+                dropna=dropna,
+            )
+        else:
+            pdseries = await get_prediction().key_to_series(
+                key=key,
+                start_datetime=resolved_start_datetime,
+                end_datetime=resolved_end_datetime,
+                interval=resolved_interval,
+                fill_method=fill_method,
+                resample_method=resample_method,
+                dropna=dropna,
+                boundary=boundary,
+                align_to_interval=align_to_interval,
+            )
+        return PydanticDateTimeSeries.from_series(pdseries)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Prediction datetime range series retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction datetime range series retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
 
 @app.get("/v1/prediction/dataframe", tags=["prediction"])
-def fastapi_prediction_dataframe_get(
+async def fastapi_prediction_dataframe_get(
     keys: Annotated[list[str], Query(description="Prediction keys.")],
     start_datetime: Annotated[
         Optional[str],
@@ -889,36 +1567,149 @@ def fastapi_prediction_dataframe_get(
         Optional[str],
         Query(description="Time duration for each interval. Defaults to 1 hour."),
     ] = None,
+    fill_method: Annotated[
+        Optional[FillMethod],
+        Query(description="Method to handle missing values during resampling."),
+    ] = None,
+    resample_method: Annotated[
+        ResampleMethod,
+        Query(description="Method used to aggregate values within a resampling interval."),
+    ] = "mean",
+    dropna: Annotated[
+        bool,
+        Query(description="Drop NAN/ None values before processing."),
+    ] = True,
+    boundary: Annotated[
+        BoundaryMode,
+        Query(description="Resampling boundary mode."),
+    ] = "context",
+    align_to_interval: Annotated[
+        bool,
+        Query(
+            description="Snap resample origin to the nearest UTC epoch-aligned boundary of interval."
+        ),
+    ] = False,
 ) -> PydanticDateTimeDataFrame:
-    """Get prediction for given key within given date range as series.
+    """Get prediction for given keys within given date range as dataframe.
 
     Args:
-        key (str): Prediction key
+        key (list[str]): Prediction keys
         start_datetime (Optional[str]): Starting datetime (inclusive).
             Defaults to start datetime of latest prediction.
         end_datetime (Optional[str]: Ending datetime (exclusive).
+            Defaults to end datetime of latest prediction.
+        interval (Optional[str]): Time duration for each interval.
+            Defaults to 1 hour.
+        fill_method (str): Method to handle missing values during resampling.
 
-    Defaults to end datetime of latest prediction.
+            - 'linear': Linearly interpolate missing values (for numeric data only).
+            - 'time': Interpolate missing values (for numeric data only).
+            - 'ffill': Forward fill missing values.
+            - 'bfill': Backward fill missing values.
+            - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+        resample_method (str):
+            Method used to aggregate values within a resampling interval.
+
+            - "first": Use the first value in each interval.
+            - "mean": Compute the arithmetic mean of all samples in each interval.
+            - "interval_mean": Compute the time-weighted mean assuming each
+                value remains valid until the next timestamp (piecewise-constant
+                signal).
+
+        dropna: (bool): Whether to drop NAN/ None values before processing.
+            Defaults to True.
+        boundary (Literal["strict", "context"]): resampling boundary
+            "strict"  → only values inside [start, end)
+            "context" → include one value before and after for proper resampling
+        align_to_interval (bool): When True, snap the resample origin to the nearest
+            UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+            that bucket timestamps always fall on wall-clock-round times regardless of
+            when ``start_datetime`` falls:
+
+            - 15-minute interval → buckets on :00, :15, :30, :45
+            - 1-hour interval    → buckets on the hour
+
+            When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+            no start is given), preserving the existing behaviour where buckets are
+            aligned to the query window rather than the clock.
+
+            Set to True when storing compacted records back to the database so that the
+            resulting timestamps are predictable and human-readable.  Leave False for
+            forecast or reporting queries where alignment to the exact query window is
+            more important than clock-round boundaries.
     """
+    resolved_end_datetime: DateTime | None
+    resolved_start_datetime: DateTime | None
+    resolved_interval: Duration | None = None
     for key in keys:
         if key not in get_prediction().record_keys:
-            raise HTTPException(status_code=404, detail=f"Key '{key}' is not available.")
+            raise EOSProblem(
+                status=404,
+                title="Prediction dataframe retrieval failed",
+                detail=f"Key '{key}' is not available.",
+            )
     if start_datetime is None:
-        start_datetime = get_prediction().ems_start_datetime
+        resolved_start_datetime = get_prediction().ems_start_datetime
     else:
-        start_datetime = to_datetime(start_datetime)
+        try:
+            resolved_start_datetime = _location_datetime(start_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction dataframe retrieval failed",
+                detail=f"Invalid start datetime '{start_datetime}'",
+                cause=e,
+            ) from e
     if end_datetime is None:
-        end_datetime = get_prediction().end_datetime
+        resolved_end_datetime = get_prediction().end_datetime
     else:
-        end_datetime = to_datetime(end_datetime)
-    df = get_prediction().keys_to_dataframe(
-        keys=keys, start_datetime=start_datetime, end_datetime=end_datetime, interval=interval
-    )
-    return PydanticDateTimeDataFrame.from_dataframe(df, tz=get_config().general.timezone)
+        try:
+            resolved_end_datetime = _location_datetime(end_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction dataframe retrieval failed",
+                detail=f"Invalid end datetime '{end_datetime}'",
+                cause=e,
+            ) from e
+
+    if interval is not None:
+        try:
+            resolved_interval = to_duration(interval)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction dataframe retrieval failed",
+                detail=f"Invalid interval '{interval}'",
+                cause=e,
+            ) from e
+
+    try:
+        prediction_df = await get_prediction().keys_to_dataframe(
+            keys=keys,
+            start_datetime=resolved_start_datetime,
+            end_datetime=resolved_end_datetime,
+            interval=resolved_interval,
+            fill_method=fill_method,
+            resample_method=resample_method,
+            dropna=dropna,
+            boundary=boundary,
+            align_to_interval=align_to_interval,
+        )
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction dataframe retrieval failed",
+            detail=f"Error on prediction dataframe: {e}",
+            cause=e,
+        ) from e
+
+    return PydanticDateTimeDataFrame.from_dataframe(prediction_df, tz=_location_timezone())
 
 
 @app.get("/v1/prediction/list", tags=["prediction"])
-def fastapi_prediction_list_get(
+async def fastapi_prediction_list_get(
     key: Annotated[str, Query(description="Prediction key.")],
     start_datetime: Annotated[
         Optional[str],
@@ -932,6 +1723,28 @@ def fastapi_prediction_list_get(
         Optional[str],
         Query(description="Time duration for each interval. Defaults to 1 hour."),
     ] = None,
+    fill_method: Annotated[
+        Optional[FillMethod],
+        Query(description="Method to handle missing values during resampling."),
+    ] = None,
+    resample_method: Annotated[
+        ResampleMethod,
+        Query(description="Method used to aggregate values within a resampling interval."),
+    ] = "mean",
+    dropna: Annotated[
+        bool,
+        Query(description="Drop NAN/ None values before processing."),
+    ] = True,
+    boundary: Annotated[
+        BoundaryMode,
+        Query(description="Resampling boundary mode."),
+    ] = "context",
+    align_to_interval: Annotated[
+        bool,
+        Query(
+            description="Snap resample origin to the nearest UTC epoch-aligned boundary of interval."
+        ),
+    ] = False,
 ) -> List[Any]:
     """Get prediction for given key within given date range as value list.
 
@@ -943,36 +1756,129 @@ def fastapi_prediction_list_get(
             Defaults to end datetime of latest prediction.
         interval (Optional[str]): Time duration for each interval.
             Defaults to 1 hour.
+        fill_method (str): Method to handle missing values during resampling.
+
+            - 'linear': Linearly interpolate missing values (for numeric data only).
+            - 'time': Interpolate missing values (for numeric data only).
+            - 'ffill': Forward fill missing values.
+            - 'bfill': Backward fill missing values.
+            - Defaults to 'linear' for numeric values, otherwise 'ffill'.
+
+        resample_method (str):
+            Method used to aggregate values within a resampling interval.
+
+            - "first": Use the first value in each interval.
+            - "mean": Compute the arithmetic mean of all samples in each interval.
+            - "interval_mean": Compute the time-weighted mean assuming each
+                value remains valid until the next timestamp (piecewise-constant
+                signal).
+
+        dropna: (bool): Whether to drop NAN/ None values before processing.
+            Defaults to True.
+        boundary (Literal["strict", "context"]): resampling boundary
+            "strict"  → only values inside [start, end)
+            "context" → include one value before and after for proper resampling
+        align_to_interval (bool): When True, snap the resample origin to the nearest
+            UTC epoch-aligned boundary of ``interval`` before resampling.  This ensures
+            that bucket timestamps always fall on wall-clock-round times regardless of
+            when ``start_datetime`` falls:
+
+            - 15-minute interval → buckets on :00, :15, :30, :45
+            - 1-hour interval    → buckets on the hour
+
+            When False (default), the origin is ``query_start`` (or ``"start_day"`` when
+            no start is given), preserving the existing behaviour where buckets are
+            aligned to the query window rather than the clock.
+
+            Set to True when storing compacted records back to the database so that the
+            resulting timestamps are predictable and human-readable.  Leave False for
+            forecast or reporting queries where alignment to the exact query window is
+            more important than clock-round boundaries.
     """
+    resolved_end_datetime: DateTime | None
+    resolved_interval: Duration
+    resolved_start_datetime: DateTime | None
     if key not in get_prediction().record_keys:
-        raise HTTPException(status_code=404, detail=f"Key '{key}' is not available.")
-    if start_datetime is None:
-        start_datetime = get_prediction().ems_start_datetime
-    else:
-        start_datetime = to_datetime(start_datetime)
-    if end_datetime is None:
-        end_datetime = get_prediction().end_datetime
-    else:
-        end_datetime = to_datetime(end_datetime)
-    if interval is None:
-        interval = to_duration("1 hour")
-    else:
-        interval = to_duration(interval)
-    prediction_list = (
-        get_prediction()
-        .key_to_array(
-            key=key,
-            start_datetime=start_datetime,
-            end_datetime=end_datetime,
-            interval=interval,
+        raise EOSProblem(
+            status=404,
+            title="Prediction list retrieval failed",
+            detail=f"Key '{key}' not found in predictions",
         )
-        .tolist()
-    )
-    return prediction_list
+
+    if start_datetime is None:
+        resolved_start_datetime = get_prediction().ems_start_datetime
+    else:
+        try:
+            resolved_start_datetime = _location_datetime(start_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction list retrieval failed",
+                detail=f"Invalid start datetime '{start_datetime}'",
+                cause=e,
+            ) from e
+
+    if end_datetime is None:
+        resolved_end_datetime = get_prediction().end_datetime
+    else:
+        try:
+            resolved_end_datetime = _location_datetime(end_datetime)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction list retrieval failed",
+                detail=f"Invalid end datetime '{end_datetime}'",
+                cause=e,
+            ) from e
+
+    if interval is None:
+        resolved_interval = to_duration("1 hour")
+    else:
+        try:
+            resolved_interval = to_duration(interval)
+        except Exception as e:
+            raise EOSProblem(
+                status=400,
+                title="Prediction list retrieval failed",
+                detail=f"Invalid interval '{interval}'",
+                cause=e,
+            ) from e
+
+    try:
+        prediction_array = await get_prediction().key_to_array(
+            key=key,
+            start_datetime=resolved_start_datetime,
+            end_datetime=resolved_end_datetime,
+            interval=resolved_interval,
+            fill_method=fill_method,
+            resample_method=resample_method,
+            dropna=dropna,
+            boundary=boundary,
+            align_to_interval=align_to_interval,
+        )
+        return prediction_array.tolist()
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Prediction list retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction list retrieval failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
 
-@app.put("/v1/prediction/import/{provider_id}", tags=["prediction"])
-def fastapi_prediction_import_provider(
+@app.put(
+    "/v1/prediction/import/{provider_id}",
+    tags=["prediction"],
+    dependencies=[Depends(_naive_times_of_location)],
+)
+async def fastapi_prediction_import_provider(
     provider_id: str = FastapiPath(..., description="Provider ID."),
     data: Optional[Union[PydanticDateTimeDataFrame, PydanticDateTimeData, dict]] = None,
     force_enable: Optional[bool] = None,
@@ -987,17 +1893,43 @@ def fastapi_prediction_import_provider(
     """
     try:
         provider = get_prediction().provider_by_id(provider_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found.")
-    if not provider.enabled() and not force_enable:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not enabled.")
-    try:
-        provider.import_from_json(json_str=json.dumps(data))
-        provider.update_datetime = to_datetime(in_timezone=get_config().general.timezone)
     except Exception as e:
-        raise HTTPException(
-            status_code=400, detail=f"Error on import for provider '{provider_id}': {e}"
+        raise EOSProblem(
+            status=404,
+            title="Prediction import failed",
+            detail=f"Provider '{provider_id}' not found.",
+            cause=e,
+        ) from e
+
+    if not provider.enabled() and not force_enable:
+        raise EOSProblem(
+            status=400,
+            title="Prediction import failed",
+            detail=f"Provider '{provider_id}' not enabled.",
         )
+
+    try:
+        if isinstance(data, BaseModel):
+            json_str = data.model_dump_json()
+        else:
+            json_str = json.dumps(data)
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction import failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+    if not isinstance(provider, DataImportMixin):
+        raise EOSProblem(
+            status=400,
+            title="Prediction import failed",
+            detail=f"Provider '{provider_id}' does not support data imports.",
+        )
+    await provider.import_from_json(json_str=json_str)
+    provider.update_datetime = to_datetime(in_timezone=_location_timezone())
+
     return Response()
 
 
@@ -1012,6 +1944,8 @@ async def fastapi_prediction_update(
             Defaults to False.
         force_enable: Update data even if provider is disabled.
             Defaults to False.
+
+    All providers are updated. The status is 503 if an enabled one failed.
     """
     # Ensure there is only one optimization/ energy management run at a time
     try:
@@ -1020,12 +1954,8 @@ async def fastapi_prediction_update(
             force_update=force_update,
             force_enable=force_enable,
         )
-    except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        raise HTTPException(
-            status_code=400,
-            detail=f"Error on prediction update:\n{e}\n{trace}",
-        )
+    except PredictionUpdateError as e:
+        raise EOSProblem(status=503, title="Prediction update failed", detail=str(e)) from e
 
     return Response()
 
@@ -1042,27 +1972,98 @@ async def fastapi_prediction_update_provider(
             Defaults to False.
         force_enable: Update data even if provider is disabled.
             Defaults to False.
+
+    Other providers and the adapters are not updated. The status is 503 if the provider failed.
     """
     try:
-        provider = get_prediction().provider_by_id(provider_id)
-    except ValueError:
-        raise HTTPException(status_code=404, detail=f"Provider '{provider_id}' not found.")
-
-    # Ensure there is only one optimization/ energy management run at a time
-    try:
-        await get_ems().run(
-            mode=EnergyManagementMode.PREDICTION,
-            force_update=force_update,
-            force_enable=force_enable,
-        )
+        get_prediction().provider_by_id(provider_id)
     except Exception as e:
-        trace = "".join(traceback.TracebackException.from_exception(e).format())
-        raise HTTPException(
-            status_code=400,
-            detail=f"Error on prediction update:\n{e}\n{trace}",
+        raise EOSProblem(
+            status=404,
+            title="Prediction update failed",
+            detail=f"Provider '{provider_id}' not found.",
+            cause=e,
+        ) from e
+
+    try:
+        await get_ems().update_prediction_provider(
+            provider_id, force_enable=force_enable, force_update=force_update
         )
+    except PredictionUpdateError as e:
+        raise EOSProblem(status=503, title="Prediction update failed", detail=str(e)) from e
 
     return Response()
+
+
+@app.delete("/v1/prediction/range", tags=["prediction"])
+async def fastapi_prediction_range_delete(
+    key: Annotated[str, Query(description="Prediction key.")],
+    start_datetime: Annotated[Optional[str], Query(description="Start datetime.")] = None,
+    end_datetime: Annotated[Optional[str], Query(description="End datetime.")] = None,
+) -> PydanticDateTimeSeries:
+    """Delete prediction values for a key within a datetime range."""
+    if key not in get_prediction().record_keys:
+        raise EOSProblem(
+            status=404,
+            title="Prediction value delete range failed",
+            detail=f"Key '{key}' not found in predictions",
+        )
+
+    try:
+        start_dt = _location_datetime(start_datetime) if start_datetime else None
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction value delete range failed",
+            detail=f"Invalid start datetime '{start_datetime}'",
+            cause=e,
+        ) from e
+
+    try:
+        end_dt = _location_datetime(end_datetime) if end_datetime else None
+    except Exception as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction value delete range failed",
+            detail=f"Invalid end datetime '{end_datetime}'",
+            cause=e,
+        ) from e
+
+    try:
+        await get_prediction().key_delete_by_datetime(
+            key=key,
+            start_datetime=start_dt,
+            end_datetime=end_dt,
+        )
+
+        pdseries = await get_prediction().key_to_raw_series(key=key)
+        return PydanticDateTimeSeries.from_series(pdseries)
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Prediction value delete range failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Prediction value delete range failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+
+
+@app.get("/v1/prediction/pvforecast/pvlib/modules", tags=["prediction"])
+def fastapi_prediction_pvforecast_modules_get() -> list[str]:
+    """Get module names supported by PVForecast PVLib provider."""
+    return _cec_modules().columns.tolist()
+
+
+@app.get("/v1/prediction/pvforecast/pvlib/inverters", tags=["prediction"])
+def fastapi_prediction_pvforecast_inverters_get() -> list[str]:
+    """Get inverter names supported by PVForecast PVLib provider."""
+    return _cec_inverters().columns.tolist()
 
 
 @app.get("/v1/energy-management/optimization/solution", tags=["energy-management"])
@@ -1070,11 +2071,112 @@ def fastapi_energy_management_optimization_solution_get() -> OptimizationSolutio
     """Get the latest solution of the optimization."""
     solution = get_ems().optimization_solution()
     if solution is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Can not get the optimization solution.\nDid you configure automatic optimization?",
+        raise EOSProblem(
+            status=404,
+            title="Optimization solution retrieval failed",
+            detail=(
+                "Can not get the optimization solution.\n"
+                "Did you configure automatic optimization?\n"
+                "Did you run the optimization/ energy management?"
+            ),
+        )
+
+    return solution
+
+
+@app.get("/v1/energy-management/optimization/solution/OHMRAKEL42", tags=["energy-management"])
+def fastapi_energy_management_optimization_solution_algorithm_get() -> Ohmrakel42Solution:
+    """Get the latest native OHMRAKEL42 solution."""
+    solution = get_ems().ohmrakel42_solution()
+    if solution is None:
+        raise EOSProblem(
+            status=404,
+            title="Optimization solution retrieval failed",
+            detail="Run the energy management optimization first.",
         )
     return solution
+
+
+def _legacy_solution_error(exc: ValueError) -> EOSProblem:
+    message = str(exc)
+    if isinstance(exc, ValidationError):
+        first = exc.errors(include_input=False)[0]
+        message = f"{'.'.join(map(str, first['loc']))}: {first['msg']}."
+    return EOSProblem(
+        status=409,
+        title="Plan cannot be represented in the historical solution format",
+        detail=f"{message} Use /v1/energy-management/optimization/solution/OHMRAKEL42.",
+    )
+
+
+@app.get("/v1/energy-management/optimization/solution/GENETIC", tags=["energy-management"])
+def fastapi_energy_management_optimization_solution_genetic_get() -> ConfigOptimizationResponse:
+    """Read the published plan using GENETIC's slot-based wire format."""
+    outcome = get_ems().planning_outcome()
+    if outcome is None:
+        raise EOSProblem(
+            status=404, title="No optimization result", detail="Run configured optimization first."
+        )
+    try:
+        return genetic_solution(outcome)
+    except ValueError as exc:
+        raise _legacy_solution_error(exc) from exc
+
+
+@app.get("/v1/energy-management/optimization/solution/GENETIC0", tags=["energy-management"])
+def fastapi_energy_management_optimization_solution_genetic0_get(
+    request: Request,
+) -> Genetic0Solution:
+    """Read the latest successful run using GENETIC0's hourly wire format."""
+    configured = get_ems().planning_outcome()
+    hourly: Optional[HourlySnapshot] = getattr(
+        request.app.state, "hourly_optimization_outcome", None
+    )
+    try:
+        if hourly is not None and hourly.is_latest(configured):
+            return hourly.solution()
+        if configured is not None:
+            return genetic0_solution(configured)
+    except ValueError as exc:
+        raise _legacy_solution_error(exc) from exc
+    raise EOSProblem(
+        status=404,
+        title="No optimization result",
+        detail="Submit an hourly or configured run first.",
+    )
+
+
+@app.get("/v1/energy-management/optimization/solution/{algorithm}", include_in_schema=False)
+def fastapi_energy_management_optimization_solution_unknown_get(algorithm: str) -> None:
+    """Return a problem for unknown, case-sensitive algorithm names."""
+    raise EOSProblem(status=422, title="Unknown optimization algorithm", detail=algorithm)
+
+
+@app.get(
+    "/v1/energy-management/optimization/solution/GENETIC/pdf",
+    tags=["energy-management"],
+    deprecated=True,
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+def fastapi_energy_management_optimization_solution_genetic_pdf_get() -> Response:
+    """Get the latest configuration-based OHMRAKEL42 report at the historical PDF URL.
+
+    Fetch the plan at GET /v1/energy-management/plan and the result series at
+    GET /v1/energy-management/optimization/solution when migrating.
+    """
+    outcome = get_ems().planning_outcome()
+    if outcome is None:
+        raise EOSProblem(
+            status=404,
+            title="Optimization solution report retrieval failed",
+            detail="Run the configuration-based energy management optimization first.",
+        )
+    return Response(
+        content=optimization_report(outcome),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="optimization-genetic.pdf"'},
+    )
 
 
 @app.get("/v1/energy-management/plan", tags=["energy-management"])
@@ -1082,20 +2184,159 @@ def fastapi_energy_management_plan_get() -> EnergyManagementPlan:
     """Get the latest energy management plan."""
     plan = get_ems().plan()
     if plan is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Can not get the energy management plan.\nDid you configure automatic optimization?",
+        raise EOSProblem(
+            status=404,
+            title="Optimization plan retrieval failed",
+            detail=(
+                "Can not get the optimization plan.\n"
+                "Did you configure automatic optimization?\n"
+                "Did you run the optimization/ energy management?"
+            ),
+        )
+
+    return plan
+
+
+@app.get("/v1/energy-management/thermal-plan", tags=["energy-management"])
+def fastapi_energy_management_thermal_plan_get() -> list[ThermalPlan]:
+    """Get the latest thermal plans, one per heat source with a zone.
+
+    Each plan holds the room temperature target and limits per slot. The planned heat and
+    electric power are forecast columns of the optimization solution
+    (`<source id>_planned_heat_w`, `<source id>_planned_electric_w`), not set points.
+    The list is empty when the latest run planned no heat source.
+    """
+    if get_ems().ohmrakel42_solution() is None:
+        raise EOSProblem(
+            status=404,
+            title="Thermal plan retrieval failed",
+            detail=(
+                "Can not get the thermal plan.\n"
+                "Did you run the energy management with the 'OHMRAKEL42' algorithm?"
+            ),
+        )
+    return get_ems().thermal_plans()
+
+
+@app.post("/v1/energy-management/run", tags=["energy-management"])
+async def fastapi_energy_management_run_post(
+    request: Request,
+    parameters: EnergyManagementRunRequest = Body(default_factory=EnergyManagementRunRequest),
+) -> EnergyManagementPlan:
+    """Run the energy management with the stored configuration and return the plan.
+
+    The body may carry runtime values (state of charge, forecast series, vehicle plug-in
+    times, blocks of heat sources, reported absences) and changed_devices. Those devices
+    are planned first, starting from the last plan. Everything else comes from the
+    configuration. Query parameters are rejected.
+    """
+    if request.query_params:
+        raise EOSProblem(
+            status=422,
+            title="Invalid optimization query",
+            detail="Configure optimization settings; query overrides are not supported.",
+        )
+    try:
+        solution = await get_ems().run(
+            mode=EnergyManagementMode.OPTIMIZATION,
+            ohmrakel42_request=parameters,
+            changed_devices=parameters.changed_devices,
+        )
+    except ValueError as exc:
+        raise EOSProblem(status=422, title="Planning failed", detail=str(exc)) from exc
+    plan = get_ems().plan()
+    if solution is None or plan is None:
+        raise EOSProblem(
+            status=503,
+            title="Planning produced no plan",
+            detail="The energy management is disabled or did not complete.",
         )
     return plan
 
 
-@app.get("/strompreis", tags=["prediction"])
-async def fastapi_strompreis() -> list[float]:
-    """Deprecated: Electricity Market Price Prediction per Wh (€/Wh).
+async def _updated_provider(provider_id: str) -> PredictionProvider:
+    """Update a provider for a deprecated endpoint, whatever provider is configured.
 
-    Electricity prices start at 00.00.00 today and are provided for 48 hours.
-    If no prices are available the missing ones at the start of the series are
-    filled with the first available price.
+    The configuration stays as it is, and so do the data of the other providers. If the update
+    fails, the provider keeps its former data.
+
+    Args:
+        provider_id (str): ID of the provider.
+
+    Returns:
+        PredictionProvider: The provider.
+    """
+    try:
+        await get_ems().update_prediction_provider(
+            provider_id, force_enable=True, force_update=True
+        )
+    except PredictionUpdateError as e:
+        logger.warning(f"{e} Its former data is used, if there is any.")
+    return get_prediction().provider_by_id(provider_id)
+
+
+def _today_and_tomorrow() -> tuple[DateTime, DateTime]:
+    """Return the start and the end of the 48 hours the deprecated endpoints provide.
+
+    They are 48 hours also if the clock is changed, when two days have 47 or 49 hours.
+    """
+    start_datetime = to_datetime(in_timezone=_location_timezone()).start_of("day")
+    return start_datetime, start_datetime.add(hours=48)
+
+
+async def _prices_with_fixed_fees(
+    provider: ElecPriceProvider, start_datetime: DateTime, end_datetime: DateTime
+) -> list[float]:
+    """Return hourly electricity prices with the fees of the configured schedule.
+
+    The stored fees, and the stored prices that include them, only cover the prediction horizon.
+    The schedule also gives the fees before and after it.
+
+    Args:
+        provider (ElecPriceProvider): The provider of the prices.
+        start_datetime (DateTime): Start of the first hour.
+        end_datetime (DateTime): End of the last hour.
+
+    Returns:
+        list[float]: The prices [amount/Wh].
+
+    Raises:
+        KeyError: If there are no prices.
+    """
+    interval = to_duration("15 minutes")  # Fees may change within an hour
+    prices = pd.Series(
+        await provider.key_to_array(
+            key="elecprice_marketprice_raw_wh",
+            start_datetime=start_datetime,
+            end_datetime=end_datetime,
+            interval=interval,
+            fill_method="ffill",
+            resample_method="interval_mean",
+        )
+    )
+    schedule = get_config().elecfee.elecfeefixed
+    grid = (start_datetime, end_datetime, interval)
+    amounts = schedule.consumption_amt_kwh.to_array(*grid, dropna=False) / 1000
+    percentages = schedule.consumption_percent_amt.to_array(*grid, dropna=False)
+    fees = pd.DataFrame(
+        {
+            "elecfee_consumption_amt_wh": amounts,
+            "elecfee_consumption_percent_amt": percentages,
+        }
+    )
+    # Like in the predictions, the former fee stays in a window without a value.
+    fees = fees.ffill().fillna(0.0)
+    gross = provider._compute_gross(prices, fees)
+    return gross.groupby(gross.index // 4).mean().tolist()
+
+
+@app.get("/strompreis", tags=["prediction"], deprecated=True)
+async def fastapi_strompreis() -> list[float]:
+    """Deprecated: Electricity Market Price Prediction per Wh [amount/Wh].
+
+    Electricity prices start at 00.00.00 today and are provided for 48 hours
+    in 1-hour intervals. If no prices are available the missing ones at the
+    start of the series are filled with the first available price.
 
     Note:
         Electricity price charges are added.
@@ -1107,45 +2348,33 @@ async def fastapi_strompreis() -> list[float]:
         '/v1/prediction/list?key=elecprice_marketprice_wh' or
         '/v1/prediction/list?key=elecprice_marketprice_kwh' instead.
     """
-    settings = SettingsEOS(
-        elecprice=ElecPriceCommonSettings(
-            provider="ElecPriceAkkudoktor",
-        )
-    )
-    get_config().merge_settings(settings=settings)
+    # The provider adds the stored fees to the prices, so the configured ones are needed first.
+    for fee_provider in get_prediction().enabled_providers:
+        if isinstance(fee_provider, ElecFeeProvider):
+            await _updated_provider(fee_provider.provider_id())
+    provider = cast(ElecPriceProvider, await _updated_provider("ElecPriceAkkudoktor"))
 
-    # Ensure there is only one optimization/ energy management run at a time
+    start_datetime, end_datetime = _today_and_tomorrow()
     try:
-        await get_ems().run(
-            mode=EnergyManagementMode.PREDICTION,
-            force_update=True,
+        if get_config().elecfee.provider == ElecFeeFixed.provider_id():
+            return await _prices_with_fixed_fees(provider, start_datetime, end_datetime)
+        elecprice_array = await provider.key_to_array(
+            key="elecprice_marketprice_wh",
+            start_datetime=start_datetime,
+            end_datetime=end_datetime,
+            interval=to_duration("1 hour"),
+            fill_method="ffill",
+            resample_method="interval_mean",
         )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not update predictions: {e}",
-        )
-    # Get the current date and the end date based on prediction hours
-    # Fetch prices for the specified date range
-    start_datetime = to_datetime().start_of("day")
-    end_datetime = start_datetime.add(days=2)
-    try:
-        elecprice = (
-            get_prediction()
-            .key_to_array(
-                key="elecprice_marketprice_wh",
-                start_datetime=start_datetime,
-                end_datetime=end_datetime,
-            )
-            .tolist()
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not get the electricity price forecast: {e}.\nDid you configure the electricity price forecast provider?",
-        )
+    except KeyError as e:
+        raise EOSProblem(
+            status=404, title="Electricity price prediction failed", detail=str(e)
+        ) from e
+    return elecprice_array.tolist()
 
-    return elecprice
+
+# Measurement key of the energy meter readings made from the data of `/gesamtlast`
+GESAMTLAST_KEY = "gesamtlast_emr"
 
 
 class GesamtlastRequest(PydanticBaseModel):
@@ -1154,15 +2383,18 @@ class GesamtlastRequest(PydanticBaseModel):
     hours: int
 
 
-@app.post("/gesamtlast", tags=["prediction"])
+@app.post("/gesamtlast", tags=["prediction"], deprecated=True)
 async def fastapi_gesamtlast(request: GesamtlastRequest) -> list[float]:
     """Deprecated: Total Load Prediction with adjustment.
 
     Endpoint to handle total load prediction adjusted by latest measured data.
 
-    Total load prediction starts at 00.00.00 today and is provided for 48 hours.
-    If no prediction values are available the missing ones at the start of the series are
-    filled with the first available prediction value.
+    Total load prediction starts at 00.00.00 today and is provided for 48 hours
+    in 1-hour intervals. If no prediction values are available the missing ones
+    at the start of the series are filled with the first available prediction value.
+
+    The forecast is calculated from the request alone. It does not change the configuration or
+    the load forecast EOS plans with. `hours` is accepted, but not used.
 
     Note:
         Use '/v1/prediction/list?key=loadforecast_power_w' instead.
@@ -1172,97 +2404,57 @@ async def fastapi_gesamtlast(request: GesamtlastRequest) -> list[float]:
         '/v1/measurement/dataframe' or
         '/v1/measurement/data'
     """
-    settings = {
-        "prediction": {
-            "hours": request.hours,
-        },
-        "load": {
-            "provider": "LoadAkkudoktorAdjusted",
-            "loadakkudoktor": {
-                "loadakkudoktor_year_energy_kwh": request.year_energy,
-            },
-        },
-        "measurement": {
-            "load_emr_keys": ["gesamtlast_emr"],
-        },
-    }
-    get_config().merge_settings_from_dict(settings)
-
-    # Insert measured data into EOS measurement
-    # Convert from energy per interval to dummy energy meter readings
-    measurement_key = "gesamtlast_emr"
-    get_measurement().key_delete_by_datetime(
-        key=measurement_key
-    )  # delete all gesamtlast_emr measurements
-    energy = {}
+    hourly_energy_kwh: list[tuple[DateTime, float]] = []
     try:
         for data_dict in request.measured_data:
-            dt_str = to_datetime(data_dict["time"], as_string=True)
-            value = float(data_dict["Last"])
-            energy[dt_str] = value
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Invalid measured data: {e}.",
-        )
-    energy_mr_dates = []
-    energy_mr_values = []
-    energy_mr = 0.0
-    for i, key in enumerate(sorted(energy)):
-        energy_mr += energy[key]
-        dt = to_datetime(key)
-        if i == 0:
-            # first element, add start value before
-            dt_before = dt - to_duration("1 hour")
-            energy_mr_dates.append(dt_before)
-            energy_mr_values.append(0.0)
-        energy_mr_dates.append(dt)
-        energy_mr_values.append(energy_mr)
-    get_measurement().key_from_lists(measurement_key, energy_mr_dates, energy_mr_values)
+            time = _location_datetime(data_dict["time"])
+            energy_kwh = float(data_dict["Last"])
+            if not math.isfinite(energy_kwh):
+                raise ValueError(f"'Last' at {time} is not a finite number.")
+            hourly_energy_kwh.append((time, energy_kwh))
+    except KeyError as e:
+        raise EOSProblem(
+            status=404,
+            title="Total load prediction failed",
+            detail=str(e),
+            cause=e,
+        ) from e
+    except (TypeError, ValueError) as e:
+        raise EOSProblem(
+            status=400,
+            title="Total load prediction failed",
+            detail=str(e),
+            cause=e,
+        ) from e
 
-    # Ensure there is only one optimization/ energy management run at a time
-    try:
-        await get_ems().run(
-            mode=EnergyManagementMode.PREDICTION,
-            force_update=True,
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not update predictions: {e}",
-        )
+    # A configuration may use the measurements of this endpoint for its own load forecast.
+    if GESAMTLAST_KEY in get_measurement().record_keys:
+        # `time` is the start of the hour and `Last` the energy of that hour (time .. time +
+        # 1 hour), so each meter reading belongs to the end of its hour.
+        energy_mr_dates, energy_mr_values = hourly_energy_to_meter_readings(hourly_energy_kwh)
+        await get_measurement().key_delete_by_datetime(key=GESAMTLAST_KEY)
+        await get_measurement().key_from_lists(GESAMTLAST_KEY, energy_mr_dates, energy_mr_values)
 
-    # Get the forcast starting at start of day
-    start_datetime = to_datetime().start_of("day")
-    end_datetime = start_datetime.add(days=2)
-    try:
-        prediction_list = (
-            get_prediction()
-            .key_to_array(
-                key="loadforecast_power_w",
-                start_datetime=start_datetime,
-                end_datetime=end_datetime,
-            )
-            .tolist()
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not get the total load forecast: {e}.\nDid you configure the load forecast provider?",
-        )
-
-    return prediction_list
+    start_datetime, end_datetime = _today_and_tomorrow()
+    return await asyncio.to_thread(
+        legacy_load_forecast,
+        request.year_energy,
+        start_datetime,
+        end_datetime,
+        to_datetime(in_timezone=_location_timezone()),
+        hourly_energy_kwh,
+    )
 
 
-@app.get("/gesamtlast_simple", tags=["prediction"])
+@app.get("/gesamtlast_simple", tags=["prediction"], deprecated=True)
 async def fastapi_gesamtlast_simple(year_energy: float) -> list[float]:
     """Deprecated: Total Load Prediction.
 
     Endpoint to handle total load prediction.
 
-    Total load prediction starts at 00.00.00 today and is provided for 48 hours.
-    If no prediction values are available the missing ones at the start of the series are
-    filled with the first available prediction value.
+    Total load prediction starts at 00.00.00 today and is provided for 48 hours
+    in 1-hour intervals. If no prediction values are available the missing ones
+    at the start of the series are filled with the first available prediction value.
 
     Args:
         year_energy (float): Yearly energy consumption in Wh.
@@ -1273,48 +2465,14 @@ async def fastapi_gesamtlast_simple(year_energy: float) -> list[float]:
         and then request data with
         '/v1/prediction/list?key=loadforecast_power_w' instead.
     """
-    settings = SettingsEOS(
-        load=LoadCommonSettings(
-            provider="LoadAkkudoktor",
-            loadakkudoktor=LoadAkkudoktorCommonSettings(
-                loadakkudoktor_year_energy_kwh=year_energy / 1000,  # Convert to kWh
-            ),
-        )
+    start_datetime, end_datetime = _today_and_tomorrow()
+    return await asyncio.to_thread(
+        legacy_load_forecast,
+        year_energy / 1000,  # Convert to kWh
+        start_datetime,
+        end_datetime,
+        to_datetime(in_timezone=_location_timezone()),
     )
-    get_config().merge_settings(settings=settings)
-
-    # Ensure there is only one optimization/ energy management run at a time
-    try:
-        await get_ems().run(
-            mode=EnergyManagementMode.PREDICTION,
-            force_update=True,
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not update predictions: {e}",
-        )
-
-    # Get the forcast starting at start of day
-    start_datetime = to_datetime().start_of("day")
-    end_datetime = start_datetime.add(days=2)
-    try:
-        prediction_list = (
-            get_prediction()
-            .key_to_array(
-                key="loadforecast_power_w",
-                start_datetime=start_datetime,
-                end_datetime=end_datetime,
-            )
-            .tolist()
-        )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not get the total load forecast: {e}.\nDid you configure the load forecast provider?",
-        )
-
-    return prediction_list
 
 
 class ForecastResponse(PydanticBaseModel):
@@ -1328,9 +2486,9 @@ async def fastapi_pvforecast() -> ForecastResponse:
 
     Endpoint to handle PV forecast prediction.
 
-    PVForecast starts at 00.00.00 today and is provided for 48 hours.
-    If no forecast values are available the missing ones at the start of the series are
-    filled with the first available forecast value.
+    PVForecast starts at 00.00.00 today and is provided for 48 hours
+    in 1-hour intervals. If no forecast values are available the missing ones
+    at the start of the series are filled with the first available forecast value.
 
     Note:
         Set PVForecastAkkudoktor as provider, then update data with
@@ -1339,43 +2497,32 @@ async def fastapi_pvforecast() -> ForecastResponse:
         '/v1/prediction/list?key=pvforecast_ac_power' and
         '/v1/prediction/list?key=pvforecastakkudoktor_temp_air' instead.
     """
-    settings = SettingsEOS(pvforecast=PVForecastCommonSettings(provider="PVForecastAkkudoktor"))
-    get_config().merge_settings(settings=settings)
+    provider = await _updated_provider("PVForecastAkkudoktor")
 
-    # Ensure there is only one optimization/ energy management run at a time
+    start_datetime, end_datetime = _today_and_tomorrow()
     try:
-        await get_ems().run(
-            mode=EnergyManagementMode.PREDICTION,
-            force_update=True,
+        ac_power_array = await provider.key_to_array(
+            key="pvforecast_ac_power",
+            start_datetime=start_datetime,
+            end_datetime=end_datetime,
+            interval=to_duration("1 hour"),
+            fill_method="ffill",
+            resample_method="interval_mean",
+            dropna=True,
+            boundary="context",
         )
-    except Exception as e:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Can not update predictions: {e}",
+        ac_power_list = ac_power_array.tolist()
+        temp_air_array = await provider.key_to_array(
+            key="pvforecastakkudoktor_temp_air",
+            start_datetime=start_datetime,
+            end_datetime=end_datetime,
+            interval=to_duration("1 hour"),
+            fill_method="ffill",
+            resample_method="interval_mean",
+            dropna=True,
+            boundary="context",
         )
-
-    # Get the forcast starting at start of day
-    start_datetime = to_datetime().start_of("day")
-    end_datetime = start_datetime.add(days=2)
-    try:
-        ac_power = (
-            get_prediction()
-            .key_to_array(
-                key="pvforecast_ac_power",
-                start_datetime=start_datetime,
-                end_datetime=end_datetime,
-            )
-            .tolist()
-        )
-        temp_air = (
-            get_prediction()
-            .key_to_array(
-                key="pvforecastakkudoktor_temp_air",
-                start_datetime=start_datetime,
-                end_datetime=end_datetime,
-            )
-            .tolist()
-        )
+        temp_air_list = temp_air_array.tolist()
     except Exception as e:
         raise HTTPException(
             status_code=404,
@@ -1383,59 +2530,138 @@ async def fastapi_pvforecast() -> ForecastResponse:
         )
 
     # Return both forecasts as a JSON response
-    return ForecastResponse(temperature=temp_air, pvpower=ac_power)
+    return ForecastResponse(temperature=temp_air_list, pvpower=ac_power_list)
 
 
-@app.post("/optimize", tags=["optimize"])
-async def fastapi_optimize(
-    parameters: GeneticOptimizationParameters,
-    start_hour: Annotated[
-        Optional[int], Query(description="Defaults to current hour of the day.")
-    ] = None,
-    ngen: Annotated[
-        Optional[int], Query(description="Number of indivuals to generate for genetic algorithm.")
-    ] = None,
-) -> GeneticSolution:
-    """Deprecated: Optimize.
+@app.post("/v1/optimize", tags=["optimize"])
+async def fastapi_optimize_config(
+    request: Request,
+    parameters: ConfigOptimizationRequest = Body(default_factory=ConfigOptimizationRequest),
+) -> ConfigOptimizationResponse:
+    """Optimize with OHMRAKEL42 using configured devices and optional observations.
 
-    Endpoint to handle optimization.
-
-    Note:
-        Use automatic optimization instead.
+    Forecast arrays start at local midnight and contain Wh per configured slot. Prices
+    are currency per Wh. Query overrides are rejected. The compatibility response keeps the
+    historical on/off discharge contract, so this run plans only on/off discharge.
     """
-    if start_hour is None:
-        start_datetime = None
-    else:
-        start_datetime = to_datetime().set(hour=start_hour)
+    if request.query_params:
+        raise EOSProblem(
+            status=422,
+            title="Invalid optimization query",
+            detail="Configure optimization settings; query overrides are not supported.",
+        )
 
-    # Ensure there is only one optimization/ energy management run at a time
+    from akkudoktoreos.optimization.solution import PlanningOutcome
+    from akkudoktoreos.server.rest.optimizecompat import (
+        ConfiguredCompatibilityPlanningRequest,
+    )
+
+    responses: list[ConfigOptimizationResponse] = []
+
+    def build_response(outcome: PlanningOutcome) -> None:
+        """Build the response and check it as JSON, before the plan is published."""
+        try:
+            response = genetic_solution(outcome)
+            TypeAdapter(ConfigOptimizationResponse).dump_json(
+                response, by_alias=True, warnings=False
+            )
+        except LegacyRepresentationError:
+            raise
+        except (ValueError, PydanticSerializationError) as exc:
+            # The message of the cause can contain values.
+            raise ValueError(
+                f"The response for the plan is not valid ({type(exc).__name__})."
+            ) from None
+        responses.append(response)
+
     try:
         await get_ems().run(
-            start_datetime=start_datetime,
             mode=EnergyManagementMode.OPTIMIZATION,
-            genetic_parameters=parameters,
-            genetic_individuals=ngen,
+            ohmrakel42_request=ConfiguredCompatibilityPlanningRequest.from_compatibility_request(
+                parameters
+            ),
+            binary_discharge=True,
+            before_publish=build_response,
         )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Optimize error: {e}.")
+    except LegacyRepresentationError as exc:
+        raise EOSProblem(
+            status=409,
+            title="Plan cannot be represented in the historical solution format",
+            detail=f"{exc} Use /v1/energy-management/run.",
+        ) from exc
+    except ValueError as exc:
+        raise EOSProblem(status=503, title="Optimization failed", detail=str(exc)) from exc
+    if not responses:
+        raise EOSProblem(
+            status=503,
+            title="Optimization failed",
+            detail="No new solution was produced. Check configured devices and forecast coverage.",
+        )
+    return responses[0]
 
-    solution = get_ems().genetic_solution()
-    if solution is None:
-        raise HTTPException(status_code=400, detail="Optimize error: no solution stored by run.")
 
-    return solution
+@app.post("/optimize", tags=["optimize"], deprecated=True)
+async def fastapi_optimize(
+    request: Request,
+    parameters: HourlyOptimizationRequest,
+    start_hour: Annotated[
+        Optional[int], Query(ge=0, le=23, description="Defaults to the current local hour.")
+    ] = None,
+    ngen: Annotated[
+        Optional[int], Query(deprecated=True, description="Accepted for compatibility.")
+    ] = None,
+) -> HourlyOptimizationResponse:
+    """Plan with hourly forecasts and devices for this request only.
+
+    For new integrations use /v1/energy-management/run with devices in the configuration.
+    The historical genome, number of generations and display temperatures have no effect.
+    """
+    from akkudoktoreos.server.rest.optimizecompat import optimize_hourly
+
+    now = to_datetime(in_timezone=_location_timezone())
+    start = now.start_of("hour")
+    if start_hour is not None:
+        start = start.set(hour=start_hour)
+        if start.date() < now.date() or start.hour < start_hour:
+            # The clock skips this hour and start is before it. GENETIC0 took the next one.
+            start = start.add(hours=1)
+    try:
+        response, outcome = await optimize_hourly(parameters, start)
+    except ValueError as exc:
+        raise EOSProblem(status=422, title="Hourly planning failed", detail=str(exc)) from exc
+    request.app.state.hourly_optimization_outcome = HourlySnapshot.published(
+        parameters, response, outcome, get_ems().planning_outcome()
+    )
+    return response
 
 
-@app.get("/visualization_results.pdf", response_class=PdfResponse, tags=["optimize"])
-def get_pdf() -> PdfResponse:
-    # Endpoint to serve the generated PDF with visualization results
-    output_path = get_config().general.data_output_path
-    if output_path is None or not output_path.is_dir():
-        raise HTTPException(status_code=404, detail=f"Output path does not exist: {output_path}.")
-    file_path = output_path / "visualization_results.pdf"
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="No visualization result available.")
-    return PdfResponse(file_path)
+@app.get(
+    "/visualization_results.pdf",
+    tags=["optimize"],
+    deprecated=True,
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+def get_pdf(request: Request) -> Response:
+    """Get the report for the latest hourly compatibility request.
+
+    The POST /optimize response includes the controls and series. For ongoing operation,
+    use the energy-management run, plan and optimization solution APIs.
+    """
+    snapshot: Optional[HourlySnapshot] = getattr(
+        request.app.state, "hourly_optimization_outcome", None
+    )
+    if snapshot is None:
+        raise EOSProblem(
+            status=404,
+            title="Optimization solution report retrieval failed",
+            detail="Submit an hourly optimization request to POST /optimize first.",
+        )
+    return Response(
+        content=optimization_report(snapshot.outcome, hourly=True),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'inline; filename="optimization-report.pdf"'},
+    )
 
 
 @app.get("/site-map", include_in_schema=False)
@@ -1480,71 +2706,140 @@ def _sanitize_redirect_path(path: str) -> Optional[str]:
     if lowered.startswith(("http://", "https://", "//")) or "://" in lowered:
         return None
     # Prevent directory traversal outside the intended root
-    parts = [p for p in cleaned.split("/") if p not in ("", ".")]
-    depth = 0
-    for p in parts:
-        if p == "..":
-            depth -= 1
+    segments = [segment for segment in cleaned.split("/") if segment not in ("", ".")]
+    parts: list[str] = []
+    for segment in segments:
+        if segment == "..":
+            if not parts:
+                return None
+            parts.pop()
         else:
-            depth += 1
-        if depth < 0:
-            return None
-    return "/".join(parts)
+            parts.append(segment)
+    safe_path = "/".join(parts)
+    if safe_path and segments[-1] == "..":
+        safe_path += "/"
+    # Check the normalized first segment before encoding the path.
+    parsed = urlsplit(safe_path)
+    if parsed.scheme or parsed.netloc:
+        return None
+    return safe_path
+
+
+def _trusted_request_hosts() -> set[str]:
+    """Host names that may be taken from a request to address EOSdash.
+
+    The `Host` header is sent by the client and is not trusted. Reflecting it into an
+    absolute redirect would turn every EOS server into an open redirect. Only hosts that
+    the configuration already knows are accepted. Deployments behind a reverse proxy
+    announce their public address by `server.eosdash_public_url` instead.
+
+    Returns:
+        set[str]: Lower case host names, without brackets around IPv6 addresses.
+    """
+    settings = get_config().server
+    hosts = {"localhost", "127.0.0.1", "::1"}
+    for host in (settings.host, settings.eosdash_host):
+        if host and str(host) not in ("0.0.0.0", "::"):  # noqa: S104
+            hosts.add(str(host).lower())
+    hosts.add(get_host_ip())
+    return hosts
+
+
+def _eosdash_base_url(request: Request) -> Optional[str]:
+    """Return the configured public dashboard URL or a direct-access URL.
+
+    A proxy's public dashboard route cannot be inferred from its EOS API route.
+    Configure eosdash_public_url for TLS termination, port mappings or prefixes.
+
+    Args:
+        request: The request to take the host from for direct access.
+
+    Returns:
+        Optional[str]: Base URL of EOSdash without trailing slash. `None` if the request
+        host is not a trusted host and no public URL is configured.
+    """
+    settings = get_config().server
+    if settings.eosdash_public_url:
+        return settings.eosdash_public_url.rstrip("/")
+    port = settings.eosdash_port or 8504
+    scheme = "https" if request.url.scheme == "https" else "http"
+    # Request.url honours the Host header and parses bracketed IPv6 correctly.
+    # Forwarding headers are handled by the ASGI server and are not read here.
+    host = urlsplit(str(request.url)).hostname or ""
+    if not host or host in ("0.0.0.0", "::"):  # noqa: S104
+        host = str(settings.eosdash_host or settings.host)
+        if host in ("0.0.0.0", "::"):  # noqa: S104
+            host = get_host_ip()
+    requested_host = host.lower()
+    # Build the authority from the configured host, the detected host IP or a loopback entry.
+    trusted_host = next(
+        (trusted for trusted in _trusted_request_hosts() if trusted == requested_host), None
+    )
+    if trusted_host is None:
+        return None
+    if ":" in trusted_host:
+        trusted_host = f"[{trusted_host}]"
+    return f"{scheme}://{trusted_host}:{port}"
+
+
+def _eosdash_unknown_page(request: Request, status_code: int) -> HTMLResponse:
+    """Error page for a request that can not be answered with an EOSdash address."""
+    error_page = create_error_page(
+        status_code=str(status_code),
+        error_title="EOSdash Address Unknown",
+        error_message=(
+            f"URL is unknown: '{request.url}'. EOSdash can not be addressed for host "
+            f"'{request.url.netloc}'. Set 'server.eosdash_public_url' to the public "
+            "address of EOSdash."
+        ),
+        error_details="Untrusted request host",
+    )
+    return HTMLResponse(content=error_page, status_code=status_code)
 
 
 def redirect(request: Request, path: str) -> Union[HTMLResponse, RedirectResponse]:
+    base_url = _eosdash_base_url(request)
+
     # Path is not for EOSdash
     if not (path.startswith("eosdash") or path == ""):
-        host = get_config().server.eosdash_host
-        if host is None:
-            host = get_config().server.host
-        host = str(host)
-        port = get_config().server.eosdash_port
-        if port is None:
-            port = 8504
-        if host == "0.0.0.0":  # noqa: S104
-            # Use IP of EOS host
-            host = get_host_ip()
-        url = f"http://{host}:{port}/"
+        if base_url is None:
+            return _eosdash_unknown_page(request, 404)
         error_page = create_error_page(
             status_code="404",
             error_title="Page Not Found",
-            error_message=f"""<pre>
-URL is unknown: '{request.url}'
-Did you want to connect to <a href="{url}" class="back-button">EOSdash</a>?
-</pre>
-""",
+            error_message=f"URL is unknown: '{request.url}'. Did you want to connect to EOSdash?",
             error_details="Unknown URL",
+            link_url=f"{base_url}/",
+            link_label="Open EOSdash",
         )
         return HTMLResponse(content=error_page, status_code=404)
 
-    host = str(get_config().server.eosdash_host)
-    if host == "0.0.0.0":  # noqa: S104
-        # Use IP of EOS host
-        host = get_host_ip()
-    if host and get_config().server.eosdash_port:
-        base_url = f"http://{host}:{get_config().server.eosdash_port}"
-        safe_path = _sanitize_redirect_path(path) or ""
-        url = f"{base_url}/{safe_path}"
+    if get_config().server.eosdash_port:
+        if base_url is None:
+            return _eosdash_unknown_page(request, 404)
+        safe_path = _sanitize_redirect_path(path)
+        if safe_path is None:
+            return _eosdash_unknown_page(request, 404)
+        # Append an encoded path to the selected base so the request cannot supply URL delimiters.
+        url = f"{base_url}/" + quote(safe_path, safe="/")
         return RedirectResponse(url=url, status_code=303)
 
     # Redirect the root URL to the site map
     return RedirectResponse(url="/docs", status_code=303)
 
 
-def run_eos() -> None:
-    """Run the EOS server with the specified configurations.
+def setup_eos_config(config_eos: ConfigEOS) -> None:
+    """Set up logging and the server address defaults from the configuration.
 
-    Starts the EOS server using the Uvicorn ASGI server. Logs an error and exits if
-    binding to the host and port fails.
+    Called once per process that serves the app: by ``run_eos()``, and by the
+    app's lifespan in the worker process of uvicorn's auto-reload.
 
-    Returns:
-        None
+    Args:
+        config_eos: The EOS configuration of this process.
+
+    Raises:
+        RuntimeError: If no server port is set after applying the defaults.
     """
-    # get_config(init=True) creates the configuration, includes also ARGV args.
-    # This should not be done before nor later
-    config_eos = get_config(init=True)
-
     # Set logging to what is in config
     logger.remove()
     logging_track_config(config_eos, "logging", None, None)
@@ -1566,11 +2861,31 @@ def run_eos() -> None:
     if config_eos.server.eosdash_port is None:
         config_eos.set_nested_value("server/eosdash_port", config_eos.server.port + 1)
 
+
+def run_eos() -> None:
+    """Run the EOS server with the specified configurations.
+
+    Starts the EOS server using the Uvicorn ASGI server. Logs an error and exits if
+    binding to the host and port fails.
+
+    Returns:
+        None
+    """
+    # get_config(init=True) creates the configuration, includes also ARGV args.
+    # This should not be done before nor later
+    config_eos = get_config(init=True)
+    setup_eos_config(config_eos)
+    if config_eos.server.port is None:  # make mypy happy
+        raise RuntimeError("server.port is None despite default setup")
+
     # Switch data directories ownership to user
     fix_data_directories_permissions(run_as_user=config_eos.server.run_as_user)
 
     # Switch privileges to run_as_user
-    drop_root_privileges(run_as_user=config_eos.server.run_as_user)
+    switch_user(run_as_user=config_eos.server.run_as_user)
+
+    # Publish the effective startup port for the lightweight container probe.
+    publish_port(config_eos.server.port)
 
     # Init the other singletons (besides config_eos)
     singletons_init()
@@ -1604,7 +2919,7 @@ def run_eos() -> None:
             port=config_eos.server.port,
             log_level=uv_log_level,
             access_log=True,  # Fix server access logging to True
-            reload=config_eos.server.reload,
+            reload=bool(config_eos.server.reload),
             proxy_headers=True,
             forwarded_allow_ips="*",
         )

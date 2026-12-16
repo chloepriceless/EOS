@@ -14,38 +14,38 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "babel==2.18.0",
+    "babel==2.19.0",
     "beautifulsoup4==4.15.0",
-    "cachebox==6.1.2",
+    "cachebox==6.2.11",
     "numpy==2.4.6",
-    "numpydantic==1.10.0",
-    "matplotlib==3.11.0",
-    "contourpy==1.3.3",
-    "fastapi[standard-no-fastapi-cloud-cli]==0.138.0",
-    "fastapi_cli==0.0.27",
-    "rich-toolkit==0.20.1",
-    "python-fasthtml==0.14.3",
-    "MonsterUI==1.0.46",
-    "markdown-it-py==4.2.0",
-    "mdit-py-plugins==0.6.1",
-    "bokeh==3.9.1",
-    "uvicorn==0.49.0",
+    "numba==0.68.1",
+    "scikit-learn==1.9.1",
+    "joblib==1.4.2",
+    "numpydantic==2.0.1",
+    "fastapi[standard-no-fastapi-cloud-cli]==0.168.0",
+    "fastapi_cli==0.0.34",
+    "rich-toolkit==0.20.6",
+    "python-fasthtml==0.15.2",
+    "MonsterUI==1.0.48",
+    "markdown-it-py==4.3.0",
+    "mdit-py-plugins==0.7.0",
+    "bokeh==3.9.2",
+    "uvicorn==0.54.0",
     "scipy==1.17.1",
-    "tzfpy==1.3.1",
-    "deap==1.4.4",
+    "tzfpy==2.1.2",
     "requests==2.34.2",
-    "pandas==3.0.3",
-    "pendulum==3.2.0",
-    "platformdirs==4.10.0",
+    "pandas==3.1.1",
+    "pendulum==3.3.0",
+    "platformdirs==4.14.9",
     "psutil==7.2.2",
-    "pvlib==0.15.2",
-    "pydantic==2.13.4",
+    "pvlib==0.16.1",
+    "pydantic==2.14.4",
     "pydantic_extra_types==2.11.2",
-    "statsmodels==0.14.6",
-    "pydantic-settings==2.14.2",
-    "linkify-it-py==2.1.0",
-    "loguru==0.7.3",
-    "lmdb==2.2.1",
+    "statsmodels==0.15.0",
+    "pydantic-settings==2.16.3",
+    "linkify-it-py==2.2.0",
+    "loguru==0.8.0",
+    "lmdb==3.0.0",
 ]
 
 [project.optional-dependencies]
@@ -54,35 +54,43 @@ dev = [
     # - pre-commit-hooks
     # - isort
     # - ruff
-    # - mypy (mirrors-mypy) - sync with requirements-dev.txt (if on pypi)
+    # Mypy runs in this development environment, using uv.lock, including from pre-commit.
     # - pymarkdown
     # - commitizen - sync with requirements-dev.txt (if on pypi)
     #
     # !!! Sync .pre-commit-config.yaml with these dependencies !!!
-    "pre-commit==4.6.0",
-    "mypy==2.1.0",
-    "types-requests==2.33.0.20260518", # for mypy
-    "pandas-stubs==3.0.3.260530", # for mypy
+    "pre-commit==4.7.0",
+    "mypy==2.4.1",
+    "types-requests==2.33.0.20261030", # for mypy
+    "pandas-stubs==3.1.2.261202", # for mypy
     "tokenize-rt==6.2.0", # for mypy
-    "types-docutils==0.22.3.20260518", # for mypy
-    "types-PyYaml==6.0.12.20260518", # for mypy
-    "commitizen==4.16.4",
+    "types-docutils==0.23.1.20261212", # for mypy
+    "types-PyYaml==6.0.12.20261103", # for mypy
+    "scipy-stubs==1.17.1.5", # for mypy
+    "types-psutil==7.2.2.20261122", # for mypy
+    "commitizen==4.19.4",
     "deprecated==1.3.1", # for commitizen
 
     # Sphinx
     "sphinx==9.0.4",
     "sphinx_rtd_theme==3.1.0",
     "sphinx-tabs==3.5.0",
-    "GitPython==3.1.50",
-    "myst-parser==5.1.0",
+    "GitPython==3.2.1",
+    "myst-parser==5.2.0",
     "docutils==0.21.2",
+    "sphinxcontrib-mermaid==2.1.1   ",
 
     # Pytest
-    "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
+    "pytest-xdist==3.8.0",
     "pytest-xprocess==1.0.2",
-    "coverage==7.14.2",
+    "coverage==7.16.2",
+    "pypdf==7.0.0",
+    # Browser tests of EOSdash (pytest --browser-test). The browser itself is installed
+    # separately: uv run playwright install chromium
+    "playwright==1.65.2",
 ]
 
 [project.urls]
@@ -94,15 +102,21 @@ requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.dynamic]
-# version.txt must be generated
-version = { file = "version.txt" }
+version = { attr = "akkudoktoreos.core.version.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src/"]
-include = ["akkudoktoreos"]
+include = ["akkudoktoreos", "akkudoktoreos.*"]
 
 [tool.setuptools.package-data]
-akkudoktoreos = ["*.json", "data/*.npz", ]
+akkudoktoreos = [
+    "*.json",
+    "data/*.csv",
+    "data/*.npz",
+    "data/regular_grid_interpolator.pkl",
+    "data/profile/*/*.json",
+]
+"akkudoktoreos.server.dash" = ["assets/*.png", "assets/favicon/*"]
 
 [tool.pyright]
 # used in Pylance extension for language server
@@ -157,31 +171,93 @@ minversion = "8.3.3"
 pythonpath = [ "src", ]
 testpaths = [ "tests", ]
 markers = [
-    "docker: marks tests that require a local Docker engine"
+    "docker: marks tests that require a local Docker engine",
+    "docs: marks the Sphinx documentation build test",
+    "browser: marks EOSdash tests that run in a headless browser (enable with --browser-test)",
+    "eos_server: marks tests that start an EOS or EOSdash server on the fixed ports (set for all tests using the xprocess fixture)",
+]
+filterwarnings = [
+    # Treat pandas 4 deprecations in EOS code as errors; upstream callers remain visible.
+    "error::pandas.errors.Pandas4Warning:akkudoktoreos\\.",
+    # pvlib may exercise SciPy's root solver at night/zero irradiance; the resulting
+    # PV output is explicitly verified as zero by integration tests.
+    "ignore:invalid value encountered in divide:RuntimeWarning:scipy\\.optimize\\._chandrupatla",
 ]
 
 [tool.mypy]
+plugins = ["numpydantic.mypy", "pydantic.mypy"]
 mypy_path= "src"
+python_version = "3.13"
+platform = "linux"
 files = ["src", "tests"]
 exclude = "class_soc_calc\\.py$"
 check_untyped_defs = true
 warn_unused_ignores = true
+# Cached Pendulum analysis changes diagnostics between cold and warm runs with mypy 2.3.1.
+incremental = false
+
+[tool.pydantic-mypy]
+init_typed = true
 
 [[tool.mypy.overrides]]
 module = "akkudoktoreos.*"
 disallow_untyped_defs = true
 
 [[tool.mypy.overrides]]
-module = "sklearn.*"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "deap.*"
+module = ["sklearn.*", "joblib.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "xprocess.*"
 ignore_missing_imports = true
+
+# These dependencies do not publish complete PEP 561 typing information.
+# Keep their imports explicit; installed typed libraries and EOS code are checked.
+[[tool.mypy.overrides]]
+module = ["cachebox", "fasthtml.*", "monsterui.*", "numba.*", "pvlib.*", "statsmodels.*"]
+ignore_missing_imports = true
+
+[tool.eos-filename-linter]
+max_filename_length = 64
+
+exclude = [
+    ".git/**",
+    ".venv/**",
+    "docs/_build/**",
+    "**/*.egg-info/**",
+]
+
+# Test modules except single test modules.
+[[tool.eos-filename-linter.rules]]
+name = "pytest module: test_ prefix, lowercase letters and digits without underscores or hyphens"
+paths = ["tests/**/*.py"]
+pattern = "^test_[a-z0-9]+\\.py$"
+allowed_names = ["conftest.py"]
+exclude = ["tests/single_test_*.py"]
+suggestion = "test_prefix_alnum"
+
+# Single test modules.
+[[tool.eos-filename-linter.rules]]
+name = "Single pytest modules"
+paths = ["tests/single_test_*.py"]
+pattern = "^single_test_[a-z0-9]+\\.py$"
+suggestion = "single_test_prefix_alnum"
+
+# Production Python modules.
+[[tool.eos-filename-linter.rules]]
+name = "python source module: lowercase letters and digits without underscores or hyphens"
+paths = ["src/akkudoktoreos/**/*.py"]
+pattern = "^[a-z][a-z0-9]*\\.py$"
+allowed_names = ["__init__.py", "_version_date.py"]
+suggestion = "lowercase_alnum"
+
+# Standalone scripts.
+[[tool.eos-filename-linter.rules]]
+name = "python script: lowercase letters, digits, underscores without hyphens"
+paths = ["scripts/**/*.py"]
+pattern = "^[a-z][a-z0-9_]*\\.py$"
+allowed_names = ["__init__.py"]
+suggestion = "lowercase_snake"
 
 [tool.commitizen]
 # Only used as linter

@@ -7,10 +7,11 @@ including edge cases, error handling, and timezone behavior.
 import datetime
 import json
 import re
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import babel
+import pandas as pd
 import pendulum
 import pytest
 from pendulum.tz.timezone import Timezone
@@ -621,7 +622,7 @@ class TestToTime:
     def test_to_time_invalid_input_type(self):
         """Test to_time with invalid input type."""
         with pytest.raises(ValueError, match="Unsupported type"):
-            to_time({"invalid": "input"})
+            to_time(cast(Any, {"invalid": "input"}))
 
     def test_to_time_invalid_hour_integer(self):
         """Test to_time with invalid hour as integer."""
@@ -657,7 +658,7 @@ class TestToTime:
     def test_to_time_invalid_timezone_type(self):
         """Test to_time with invalid timezone type."""
         with pytest.raises(ValueError, match="Invalid timezone"):
-            to_time("14:30", in_timezone=123)
+            to_time("14:30", in_timezone=cast(Any, 123))
 
     def test_to_time_microseconds_precision(self):
         """Test to_time preserves microsecond precision."""
@@ -674,6 +675,36 @@ class TestToTime:
         assert result.hour == 14
         assert result.minute == 30
         assert result.second == 45
+
+    @pytest.mark.parametrize("host_timezone", ["UTC", "America/New_York"])
+    @pytest.mark.parametrize(
+        "value, expected_time, expected_microsecond",
+        [
+            ("2026-01-15T23:45", "23:45:00", 0),
+            ("2026-07-15 23:45", "23:45:00", 0),
+            ("2026-01-15 23:45:30", "23:45:30", 0),
+            ("2026-07-15T23:45:30.123456", "23:45:30", 123456),
+            ("2026-07-15T23:45Z", "01:45:00", 0),
+            ("2026-01-15 23:45+00:00", "00:45:00", 0),
+            ("2026-07-15T23:45:30.123456+03:00", "22:45:30", 123456),
+        ],
+    )
+    def test_to_time_datetime_strings_use_target_timezone(
+        self, set_other_timezone, host_timezone, value, expected_time, expected_microsecond
+    ):
+        set_other_timezone(host_timezone)
+        result = to_time(value, in_timezone="Europe/Berlin")
+        assert isinstance(result, Time)
+        assert result.format("HH:mm:ss") == expected_time
+        assert result.microsecond == expected_microsecond
+
+    @pytest.mark.parametrize("local_timezone", ["Europe/Berlin", "America/New_York"])
+    def test_to_time_naive_datetime_string_defaults_to_local_timezone(
+        self, set_other_timezone, local_timezone
+    ):
+        set_other_timezone(local_timezone)
+        assert to_time("2026-01-15T23:45", as_string="HH:mm:ss") == "23:45:00"
+        assert to_time("23:45", as_string="HH:mm:ss") == "23:45:00"
 
     @patch('akkudoktoreos.utils.datetimeutil.logger.trace')
     def test_to_time_logging_on_parse_failures(self, mock_trace):
@@ -727,7 +758,7 @@ class TestTimeUtilityIntegration:
             test_time: Time
 
         # Test with string input
-        model = TestModel(test_time="14:30:45")
+        model = TestModel.model_validate(dict(test_time="14:30:45"))
         assert isinstance(model.test_time, Time)
         assert model.test_time.hour == 14
 
@@ -748,8 +779,8 @@ class TestTimeUtilityIntegration:
 
         for case in test_cases:
             # Both should produce the same result
-            direct_result = to_time(case)
-            model_result = TestModel(test_time=case).test_time
+            direct_result = to_time(cast(Any, case))
+            model_result = TestModel.model_validate(dict(test_time=case)).test_time
 
             assert direct_result.hour == model_result.hour
             assert direct_result.minute == model_result.minute
@@ -770,12 +801,12 @@ class ScheduleModel(PydanticBaseModel):
 class TestPendulumTypes:
 
     def test_valid_schedule_model(self):
-        model = ScheduleModel(
+        model = ScheduleModel.model_validate(dict(
             start_time="14:30:00",
             run_duration=to_duration("PT2H"),
             scheduled_at=to_datetime("2025-07-04T09:00:00+02:00"),
             run_on=to_datetime("2025-07-04")
-        )
+        ))
 
         assert isinstance(model.start_time, pendulum.Time)
         assert isinstance(model.run_duration, pendulum.Duration)
@@ -788,12 +819,12 @@ class TestPendulumTypes:
         assert model.run_on.to_date_string() == "2025-07-04"
 
     def test_json_serialization(self):
-        model = ScheduleModel(
+        model = ScheduleModel.model_validate(dict(
             start_time=pendulum.time(6, 15),
             run_duration=pendulum.duration(minutes=45),
             scheduled_at=pendulum.datetime(2025, 7, 4, 6, 15, tz="Europe/Berlin"),
             run_on=pendulum.date(2025, 7, 4)
-        )
+        ))
 
         json_data = model.model_dump(mode="json")
         assert "06:15:00" in json_data["start_time"]
@@ -809,30 +840,30 @@ class TestPendulumTypes:
 
     def test_invalid_start_time(self):
         with pytest.raises(ValidationError):
-            ScheduleModel(
+            ScheduleModel.model_validate(dict(
                 start_time="invalid",
                 run_duration="PT1H",
                 scheduled_at="2025-07-04T09:00:00+02:00",
                 run_on="2025-07-04"
-            )
+            ))
 
     def test_invalid_duration(self):
         with pytest.raises(ValidationError):
-            ScheduleModel(
+            ScheduleModel.model_validate(dict(
                 start_time="10:00:00",
                 run_duration="2 hours",  # invalid ISO 8601 duration
                 scheduled_at="2025-07-04T09:00:00+02:00",
                 run_on="2025-07-04"
-            )
+            ))
 
     def test_type_coercion(self):
         dt = pendulum.datetime(2025, 7, 4, 12, 0)
-        model = ScheduleModel(
+        model = ScheduleModel.model_validate(dict(
             start_time=pendulum.time(12, 0),
             run_duration=pendulum.duration(hours=3),
             scheduled_at=dt,
             run_on=dt.date()
-        )
+        ))
         assert model.scheduled_at.hour == 12
         assert model.run_duration.total_minutes() == 180
 
@@ -840,6 +871,152 @@ class TestPendulumTypes:
 # -----------------------------
 # to_datetime
 # -----------------------------
+
+
+@pytest.mark.parametrize("month", [1, 7], ids=["winter", "summer"])
+@pytest.mark.parametrize("separator", [" ", "T"], ids=["space", "T"])
+@pytest.mark.parametrize(
+    "in_timezone",
+    [None, "Europe/Berlin", Timezone("Europe/Berlin")],
+    ids=["local-berlin", "target-berlin-name", "target-berlin-object"],
+)
+@pytest.mark.parametrize(
+    "suffix", ["", ":00", ":00.000"], ids=["minutes", "seconds", "fractional-seconds"]
+)
+def test_to_datetime_naive_precision_uses_target_timezone(
+    monkeypatch: pytest.MonkeyPatch,
+    month: int,
+    separator: str,
+    in_timezone: str | Timezone | None,
+    suffix: str,
+) -> None:
+    """Equivalent naive strings keep their wall time and date in winter and summer."""
+    local_zone = Timezone("Europe/Berlin" if in_timezone is None else "UTC")
+    monkeypatch.setattr(pendulum, "local_timezone", lambda: local_zone)
+    expected = pendulum.datetime(2026, month, 15, 23, 45, tz="Europe/Berlin")
+
+    value = f"2026-{month:02d}-15{separator}23:45{suffix}"
+    actual = to_datetime(value, in_timezone=in_timezone)
+    assert actual == expected
+    assert actual.to_iso8601_string() == expected.to_iso8601_string()
+    # Check the location and clock components as well as the represented instant.
+    assert actual.timezone_name == "Europe/Berlin"
+    assert actual.year == 2026
+    assert actual.month == month
+    assert actual.day == 15
+    assert actual.hour == 23
+    assert actual.minute == 45
+    assert actual.second == 0
+    assert actual.microsecond == 0
+
+
+@pytest.mark.parametrize("month", [1, 7], ids=["winter", "summer"])
+@pytest.mark.parametrize("separator", [" ", "T"], ids=["space", "T"])
+@pytest.mark.parametrize(
+    "fraction, microsecond",
+    [("1", 100000), ("000001", 1), ("123456", 123456)],
+    ids=["tenths", "one-microsecond", "six-decimals"],
+)
+@pytest.mark.parametrize(
+    "in_timezone", [None, "Europe/Berlin"], ids=["local-berlin", "target-berlin"]
+)
+def test_to_datetime_naive_fractional_seconds_are_preserved(
+    monkeypatch: pytest.MonkeyPatch,
+    month: int,
+    separator: str,
+    fraction: str,
+    microsecond: int,
+    in_timezone: str | None,
+) -> None:
+    """Fractional seconds do not alter the local date, wall time, or precision."""
+    monkeypatch.setattr(pendulum, "local_timezone", lambda: Timezone("Europe/Berlin"))
+    value = f"2026-{month:02d}-15{separator}23:45:00.{fraction}"
+    expected = pendulum.datetime(2026, month, 15, 23, 45, 0, microsecond, tz="Europe/Berlin")
+    actual = to_datetime(value, in_timezone=in_timezone)
+    assert actual.to_iso8601_string() == expected.to_iso8601_string()
+    assert actual.timezone_name == "Europe/Berlin"
+    assert actual.year == 2026
+    assert actual.month == month
+    assert actual.day == 15
+    assert actual.hour == 23
+    assert actual.minute == 45
+    assert actual.second == 0
+    assert actual.microsecond == microsecond
+
+
+@pytest.mark.parametrize("month", [1, 7], ids=["winter", "summer"])
+@pytest.mark.parametrize("separator", [" ", "T"], ids=["space", "T"])
+@pytest.mark.parametrize(
+    "precision", ["", ":00", ":00.123456"], ids=["minutes", "seconds", "fractional-seconds"]
+)
+@pytest.mark.parametrize(
+    "offset", ["Z", "+00:00", "+02:00", "-05:30", "+02", "-05", "+0200", "-0530"]
+)
+def test_to_datetime_explicit_offset_preserves_instant(
+    month: int, separator: str, precision: str, offset: str
+) -> None:
+    """An explicit offset takes precedence over the timezone for naive strings."""
+    value = f"2026-{month:02d}-15{separator}23:45{precision}{offset}"
+    expected = datetime.datetime.fromisoformat(value)
+    actual = to_datetime(value, in_timezone="Europe/Berlin")
+    assert actual.timestamp() == expected.timestamp()
+    assert actual.microsecond == expected.microsecond
+    assert actual.timezone_name == "Europe/Berlin"
+
+
+@pytest.mark.parametrize("in_timezone", ["UTC", "Europe/Berlin", "Pacific/Kiritimati", "Etc/GMT+12"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-10-27T00:30:00Z",  # 02:30 CEST in Berlin, first occurrence
+        "2024-10-27T01:30:00Z",  # 02:30 CET in Berlin, second occurrence
+        "2024-10-27T02:30:00.25+01:00",
+        "2025-12-31T23:59:59.999999-12:00",
+        "2026-01-01T00:00:00+14:00",
+        "2024-06-15T12:00:00+05:45",
+        "20241027T013000Z",  # basic form of database timestamps
+    ],
+)
+def test_to_datetime_iso_instant_matches_generic_parser(value: str, in_timezone: str) -> None:
+    """ISO 8601 instants skip the format search and still match pendulum.parse, fold included."""
+    expected = cast(pendulum.DateTime, pendulum.parse(value)).in_timezone(in_timezone)
+
+    actual = to_datetime(value, in_timezone=in_timezone)
+    naive = to_datetime(value, in_timezone=in_timezone, to_naiv=True)
+
+    assert actual.isoformat() == expected.isoformat()
+    assert actual.fold == expected.fold
+    assert actual.timezone_name == in_timezone
+    assert naive.isoformat() == expected.naive().isoformat()
+    assert naive.fold == expected.naive().fold
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-13-01T00:00:00Z",
+        "2024-02-30T12:00:00+01:00",
+        "20241327T000000Z",
+        "2024-01-01T00:00:00+24:00",
+    ],
+    ids=["month-13", "february-30", "basic-month-13", "offset-24h"],
+)
+def test_to_datetime_iso_instant_out_of_range_raises(value: str) -> None:
+    """An ISO 8601 instant with an out-of-range field is still rejected."""
+    with pytest.raises(ValueError):
+        to_datetime(value, in_timezone="UTC")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [1768517100, 1768517100.123456, "1768517100.123456"],
+    ids=["integer", "fractional-float", "fractional-string"],
+)
+def test_to_datetime_unix_timestamp_keeps_utc_instant(value: int | float | str) -> None:
+    """The default timezone for naive strings does not apply to Unix timestamps."""
+    actual = to_datetime(value, in_timezone="Europe/Berlin")
+    assert actual.timestamp() == float(value)
+    assert actual.timezone_name == "Europe/Berlin"
 
 
 # Test cases for valid pendulum.duration inputs
@@ -851,7 +1028,7 @@ class TestPendulumTypes:
         # ---------------------------------------
         # - no timezone
         (
-            "TC001",
+            "date_only_local_utc",
             "Etc/UTC",
             "2024-01-01",
             None,
@@ -862,7 +1039,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC002",
+            "date_only_local_berlin",
             "Europe/Berlin",
             "2024-01-01",
             None,
@@ -873,7 +1050,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC003",
+            "date_only_berlin_matches_utc_instant",
             "Europe/Berlin",
             "2024-01-01",
             None,
@@ -884,7 +1061,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC004",
+            "seconds_space_local_paris",
             "Europe/Paris",
             "2024-01-01 00:00:00",
             None,
@@ -895,7 +1072,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC005",
+            "seconds_space_utc_matches_berlin_instant",
             "Etc/UTC",
             "2024-01-01 00:00:00",
             None,
@@ -906,7 +1083,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC006",
+            "seconds_space_berlin_matches_utc_instant",
             "Europe/Berlin",
             "2024-01-01 00:00:00",
             None,
@@ -917,7 +1094,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC007",
+            "seconds_space_local_canary",
             "Atlantic/Canary",
             "2024-01-01 12:00:00",
             None,
@@ -936,7 +1113,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC008",
+            "seconds_space_default_utc_matches_berlin_instant",
             "Etc/UTC",
             "2024-01-01 12:00:00",
             None,
@@ -947,7 +1124,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC009",
+            "seconds_space_default_berlin_matches_utc_instant",
             "Europe/Berlin",
             "2024-01-01 12:00:00",
             None,
@@ -959,7 +1136,7 @@ class TestPendulumTypes:
         ),
         # - with timezone
         (
-            "TC010",
+            "slash_date_target_berlin",
             "Etc/UTC",
             "02/02/24",
             None,
@@ -970,7 +1147,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC011",
+            "offset_datetime_target_berlin_winter",
             "Etc/UTC",
             "2024-03-03T10:20:30.000+01:00",  # No dalight saving time at this date
             None,
@@ -981,7 +1158,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC012",
+            "offset_datetime_target_berlin_summer",
             "Etc/UTC",
             "2024-04-04T10:20:30.000+02:00",
             None,
@@ -992,7 +1169,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC013",
+            "offset_datetime_to_naive",
             "Etc/UTC",
             "2024-05-05T10:20:30.000+02:00",
             None,
@@ -1004,7 +1181,7 @@ class TestPendulumTypes:
         ),
         # - without local timezone as UTC
         (
-            "TC014",
+            "date_only_target_utc",
             "UTC",
             "2024-01-03",
             None,
@@ -1015,7 +1192,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC015",
+            "slash_date_target_utc",
             "Atlantic/Canary",
             "02/02/24",
             None,
@@ -1026,7 +1203,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC016",
+            "z_datetime_preserves_utc_instant",
             "Atlantic/Canary",
             "2024-03-03T10:20:30.000Z",  # No dalight saving time at this date
             None,
@@ -1040,7 +1217,7 @@ class TestPendulumTypes:
         # from pendulum.datetime to pendulum.datetime object
         # ---------------------------------------
         (
-            "TC017",
+            "pendulum_default_utc_preserves_instant",
             "Atlantic/Canary",
             pendulum.datetime(2024, 4, 4, 0, 0, 0),
             None,
@@ -1051,7 +1228,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC018",
+            "pendulum_default_utc_to_berlin",
             "Atlantic/Canary",
             pendulum.datetime(2024, 4, 4, 1, 0, 0),
             None,
@@ -1062,7 +1239,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC019",
+            "pendulum_explicit_utc_to_berlin",
             "Atlantic/Canary",
             pendulum.datetime(2024, 4, 4, 1, 0, 0, tz="Etc/UTC"),
             None,
@@ -1073,7 +1250,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC020",
+            "pendulum_berlin_to_utc",
             "Atlantic/Canary",
             pendulum.datetime(2024, 4, 4, 2, 0, 0, tz="Europe/Berlin"),
             None,
@@ -1089,7 +1266,7 @@ class TestPendulumTypes:
         # - no timezone
         #   local timezone UTC
         (
-            "TC021",
+            "naive_seconds_as_utc_string_from_utc",
             "Etc/UTC",
             "2023-11-06T00:00:00",
             "UTC",
@@ -1101,7 +1278,7 @@ class TestPendulumTypes:
         ),
         #    local timezone "Europe/Berlin"
         (
-            "TC022",
+            "naive_seconds_as_utc_string_from_berlin",
             "Europe/Berlin",
             "2023-11-06T00:00:00",
             "UTC",
@@ -1113,7 +1290,7 @@ class TestPendulumTypes:
         ),
         # - no microseconds
         (
-            "TC023",
+            "offset_seconds_as_utc_string",
             "Atlantic/Canary",
             "2024-10-30T00:00:00+01:00",
             "UTC",
@@ -1124,7 +1301,7 @@ class TestPendulumTypes:
             False,
         ),
         (
-            "TC024",
+            "offset_seconds_as_lowercase_utc_string",
             "Atlantic/Canary",
             "2024-10-30T01:00:00+01:00",
             "utc",
@@ -1136,7 +1313,7 @@ class TestPendulumTypes:
         ),
         # - with microseconds
         (
-            "TC025",
+            "offset_fractional_seconds_as_utc_string",
             "Atlantic/Canary",
             "2024-10-07T10:20:30.000+02:00",
             "UTC",
@@ -1152,7 +1329,7 @@ class TestPendulumTypes:
         # - no timezone
         #   local timezone
         (
-            "TC026",
+            "none_returns_current_datetime",
             None,
             None,
             None,
@@ -1204,7 +1381,11 @@ def test_to_datetime(
         # print(f"Result:   {result} tz={result.timezone}")
         # print(f"Compare:  {compare}")
         if expected_approximately:
-            assert compare.time_diff < 300
+            # Compare using Unix timestamps to avoid pendulum timezone state
+            # issues and to prevent staleness from parametrize collection time.
+            import time
+
+            assert abs(result.timestamp() - time.time()) < 300
         else:
             assert compare.equal == True
 
@@ -1236,6 +1417,12 @@ class TestToDuration:
                 pendulum.duration(days=1, hours=2, minutes=30, seconds=15),
             ),
             ("3 days 4 hours", pendulum.duration(days=3, hours=4)),
+            ("1 week", pendulum.duration(days=7)),
+            ("1 week 1 day", pendulum.duration(days=8)),
+            ("2 days, 3 hours and 4 minutes", pendulum.duration(days=2, hours=3, minutes=4)),
+            ("1 hour 30 min", pendulum.duration(minutes=90)),
+            ("900.0 seconds", pendulum.duration(minutes=15)),
+            ("1.5 days", to_duration(36 * 3600)),
 
             # Integer / Float
             (3600, pendulum.duration(seconds=3600)),
@@ -1316,6 +1503,15 @@ class TestToDuration:
         [
             "not a duration",
             "5 lightyears",
+            "1 month 2 days",      # a part that is not understood
+            "2 hours or so",
+            "inf hours",
+            "nan hours",
+            "9" * 340 + " hours",
+            "1 day 2",
+            "1.2.3 days",
+            "1hr.30min",
+            "1. hour 30 min",
             (1, 2, 3),             # wrong tuple size
             {"a": 1},              # unsupported type
             None,
@@ -1376,26 +1572,73 @@ class TestToDuration:
 # -----------------------------
 
 
-def test_to_timezone_string():
-    """Test to_timezone function returns correct timezone as a string."""
-    location = (40.7128, -74.0060)  # New York City coordinates
-    result = to_timezone(location=location, as_string=True)
-    assert result == "America/New_York", "Expected timezone string 'America/New_York'"
+class TestToTimezone:
+    def test_to_timezone_string(self):
+        """Test to_timezone function returns correct timezone as a string."""
+        location = (40.7128, -74.0060)  # New York City coordinates
+        result = to_timezone(location=location, as_string=True)
+        assert result == "America/New_York", "Expected timezone string 'America/New_York'"
 
 
-def test_to_timezone_timezone():
-    """Test to_timezone function returns correct timezone as a Timezone object."""
-    location = (40.7128, -74.0060)  # New York City coordinates
-    result = to_timezone(location=location)
-    assert isinstance(result, Timezone), "Expected a Timezone object"
-    assert result.name == "America/New_York", "Expected Timezone name 'America/New_York'"
+    def test_to_timezone_timezone(self):
+        """Test to_timezone function returns correct timezone as a Timezone object."""
+        location = (40.7128, -74.0060)  # New York City coordinates
+        result = to_timezone(location=location)
+        assert isinstance(result, Timezone), "Expected a Timezone object"
+        assert result.name == "America/New_York", "Expected Timezone name 'America/New_York'"
 
 
-def test_to_timezone_invalid_coordinates():
-    """Test to_timezone function handles invalid coordinates gracefully."""
-    location = (100.0, 200.0)  # Invalid coordinates outside Earth range
-    with pytest.raises(ValueError, match="Invalid latitude/longitude"):
-        to_timezone(location=location, as_string=True)
+    def test_to_timezone_invalid_coordinates(self):
+        """Test to_timezone function handles invalid coordinates gracefully."""
+        location = (100.0, 200.0)  # Invalid coordinates outside Earth range
+        with pytest.raises(ValueError, match="Invalid latitude/longitude"):
+            to_timezone(location=location, as_string=True)
+
+
+    @pytest.mark.parametrize(
+        "utc_offset, expected",
+        [(0, "UTC"), (2, "Etc/GMT-2"), (-3, "Etc/GMT+3"), (14, "Etc/GMT-14"), (-12, "Etc/GMT+12")],
+    )
+    def test_to_timezone_utc_offset(self, utc_offset, expected):
+        """A whole-hour UTC offset gives its Etc/GMT zone (inverted sign), usable as a timezone."""
+        assert to_timezone(utc_offset=utc_offset, as_string=True) == expected
+        assert to_timezone(utc_offset=utc_offset, as_string=False).name == expected
+
+
+    @pytest.mark.parametrize("utc_offset", [5.5, -3.5, -13, 15])
+    def test_to_timezone_utc_offset_without_zone(self, utc_offset):
+        """An offset without an Etc/GMT zone raises instead of returning an invalid name."""
+        with pytest.raises(ValueError, match="No timezone for UTC offset"):
+            to_timezone(utc_offset=utc_offset, as_string=True)
+
+
+    @pytest.mark.parametrize(
+        "date_time, expected",
+        [
+            (pd.Timestamp("2026-09-16T10:00:00", tz="Europe/Berlin"), "Europe/Berlin"),
+            (to_datetime("2026-09-16T10:00:00", in_timezone="Asia/Tokyo"), "Asia/Tokyo"),
+            (pd.Timestamp("2026-09-16T08:00:00", tz="Etc/UTC"), "UTC"),
+            # pandas names a fixed offset "UTC-03:00": the Etc/GMT zone of the offset.
+            (pd.Timestamp("2026-09-16T05:00:00-03:00"), "Etc/GMT+3"),
+        ],
+    )
+    def test_to_timezone_date_time(self, date_time, expected):
+        """The timezone of a date-time is its named zone, else the Etc/GMT zone of its offset."""
+        assert to_timezone(date_time=date_time, as_string=True) == expected
+        assert to_timezone(date_time=date_time, as_string=False).name == expected
+
+
+    @pytest.mark.parametrize(
+        "date_time, match",
+        [
+            (pd.Timestamp("2026-09-16T08:00:00"), "without timezone"),
+            (pd.Timestamp("2026-09-16T13:30:00+05:30"), "No timezone for UTC offset"),
+        ],
+    )
+    def test_to_timezone_date_time_without_zone(self, date_time, match):
+        """A naive date-time or an offset without an Etc/GMT zone raises."""
+        with pytest.raises(ValueError, match=match):
+            to_timezone(date_time=date_time, as_string=True)
 
 
 # -----------------------------
@@ -1420,7 +1663,7 @@ def test_hours_in_day(set_other_timezone, local_timezone, date, in_timezone, exp
     """Test the `test_hours_in_day` function."""
     set_other_timezone(local_timezone)
     date_input = to_datetime(date, in_timezone=in_timezone)
-    assert date_input.timezone.name == in_timezone
+    assert date_input.timezone_name == in_timezone
     assert hours_in_day(date_input) == expected_hours
 
 

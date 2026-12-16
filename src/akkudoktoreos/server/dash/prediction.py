@@ -3,22 +3,25 @@ from typing import Optional, Union
 import pandas as pd
 import requests
 from bokeh.models import ColumnDataSource, LinearAxis, Range1d
-from bokeh.plotting import figure
 from monsterui.franken import FT, Grid, P
 
-from akkudoktoreos.core.pydantic import PydanticDateTimeDataFrame
-from akkudoktoreos.server.dash.bokeh import Bokeh, bokey_apply_theme_to_plot
+from akkudoktoreos.core.pydantic import PydanticDateTimeSeries
+from akkudoktoreos.server.dash.bokeh import (
+    Bokeh,
+    bokey_apply_theme_to_plot,
+    create_figure,
+)
 from akkudoktoreos.server.dash.components import Error
 
-# bar width for 1 hour bars (time given in millseconds)
-BAR_WIDTH_1HOUR = 1000 * 60 * 60
+# bar width for 15 minutes bars (time given in millseconds)
+BAR_WIDTH_15MIN = 1000 * 60 * 15
 
 
 def PVForecast(predictions: pd.DataFrame, config: dict, date_time_tz: str, dark: bool) -> FT:
     source = ColumnDataSource(predictions)
     provider = config["pvforecast"]["provider"]
 
-    plot = figure(
+    plot = create_figure(
         x_axis_type="datetime",
         title=f"PV Power Prediction ({provider})",
         x_axis_label=f"Datetime [localtime {date_time_tz}]",
@@ -30,7 +33,7 @@ def PVForecast(predictions: pd.DataFrame, config: dict, date_time_tz: str, dark:
         x="date_time",
         top="pvforecast_ac_power",
         source=source,
-        width=BAR_WIDTH_1HOUR * 0.8,
+        width=BAR_WIDTH_15MIN * 0.8,
         legend_label="AC Power",
         color="lightblue",
     )
@@ -46,7 +49,7 @@ def ElectricityPriceForecast(
     source = ColumnDataSource(predictions)
     provider = config["elecprice"]["provider"]
 
-    plot = figure(
+    plot = create_figure(
         x_axis_type="datetime",
         y_range=Range1d(
             predictions["elecprice_marketprice_kwh"].min() - 0.1,
@@ -54,7 +57,7 @@ def ElectricityPriceForecast(
         ),
         title=f"Electricity Price Prediction ({provider})",
         x_axis_label=f"Datetime [localtime {date_time_tz}]",
-        y_axis_label="Price [€/kWh]",
+        y_axis_label="Price [Amt./kWh]",
         sizing_mode="stretch_width",
         height=400,
     )
@@ -62,7 +65,7 @@ def ElectricityPriceForecast(
         x="date_time",
         top="elecprice_marketprice_kwh",
         source=source,
-        width=BAR_WIDTH_1HOUR * 0.8,
+        width=BAR_WIDTH_15MIN * 0.8,
         legend_label="Market Price",
         color="lightblue",
     )
@@ -78,7 +81,7 @@ def WeatherTempAirHumidityForecast(
     source = ColumnDataSource(predictions)
     provider = config["weather"]["provider"]
 
-    plot = figure(
+    plot = create_figure(
         x_axis_type="datetime",
         title=f"Air Temperature and Humidity Prediction ({provider})",
         x_axis_label=f"Datetime [localtime {date_time_tz}]",
@@ -115,7 +118,7 @@ def WeatherIrradianceForecast(
     source = ColumnDataSource(predictions)
     provider = config["weather"]["provider"]
 
-    plot = figure(
+    plot = create_figure(
         x_axis_type="datetime",
         title=f"Irradiance Prediction ({provider})",
         x_axis_label=f"Datetime [localtime {date_time_tz}]",
@@ -157,7 +160,7 @@ def LoadForecast(predictions: pd.DataFrame, config: dict, date_time_tz: str, dar
         year_energy = config["load"]["loadakkudoktor"]["loadakkudoktor_year_energy_kwh"]
         provider = f"{provider}, {year_energy} kWh"
 
-    plot = figure(
+    plot = create_figure(
         title=f"Load Prediction ({provider})",
         x_axis_type="datetime",
         x_axis_label=f"Datetime [localtime {date_time_tz}]",
@@ -165,36 +168,38 @@ def LoadForecast(predictions: pd.DataFrame, config: dict, date_time_tz: str, dar
         sizing_mode="stretch_width",
         height=400,
     )
-    # Add secondary y-axis for stddev
-    stddev_min = predictions["loadakkudoktor_std_power_w"].min()
-    stddev_max = predictions["loadakkudoktor_std_power_w"].max()
-    plot.extra_y_ranges["stddev"] = Range1d(start=stddev_min - 5, end=stddev_max + 5)
-    y2_axis = LinearAxis(y_range_name="stddev", axis_label="Load Standard Deviation [W]")
-    y2_axis.axis_label_text_color = "green"
-    plot.add_layout(y2_axis, "left")
-
     plot.line(
         "date_time",
         "loadforecast_power_w",
         source=source,
-        legend_label="Load forcast value (adjusted by measurement)",
+        legend_label="Load forecast value (adjusted by measurement)",
         color="red",
     )
-    plot.line(
-        "date_time",
-        "loadakkudoktor_mean_power_w",
-        source=source,
-        legend_label="Load mean value",
-        color="blue",
-    )
-    plot.line(
-        "date_time",
-        "loadakkudoktor_std_power_w",
-        source=source,
-        legend_label="Load standard deviation",
-        color="green",
-        y_range_name="stddev",
-    )
+    if "loadakkudoktor_mean_power_w" in predictions:
+        plot.line(
+            "date_time",
+            "loadakkudoktor_mean_power_w",
+            source=source,
+            legend_label="Load mean value",
+            color="blue",
+        )
+    if "loadakkudoktor_std_power_w" in predictions:
+        # Add secondary y-axis for stddev
+        stddev_min = predictions["loadakkudoktor_std_power_w"].min()
+        stddev_max = predictions["loadakkudoktor_std_power_w"].max()
+        plot.extra_y_ranges["stddev"] = Range1d(start=stddev_min - 5, end=stddev_max + 5)
+        y2_axis = LinearAxis(y_range_name="stddev", axis_label="Load Standard Deviation [W]")
+        y2_axis.axis_label_text_color = "green"
+        plot.add_layout(y2_axis, "left")
+
+        plot.line(
+            "date_time",
+            "loadakkudoktor_std_power_w",
+            source=source,
+            legend_label="Load standard deviation",
+            color="green",
+            y_range_name="stddev",
+        )
     plot.toolbar.autohide = True
     bokey_apply_theme_to_plot(plot, dark)
 
@@ -208,7 +213,9 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
     if data and data.get("dark", None) == "true":
         dark = True
 
-    # Get current configuration from server
+    # ---------------------------------------------------------------------
+    # Get configuration
+    # ---------------------------------------------------------------------
     try:
         result = requests.get(f"{server}/v1/config", timeout=10)
         result.raise_for_status()
@@ -220,40 +227,91 @@ def Prediction(eos_host: str, eos_port: Union[str, int], data: Optional[dict] = 
         )
     config = result.json()
 
-    # Get Forecasts
+    # ---------------------------------------------------------------------
+    # Describe how every prediction should be retrieved.
+    # ---------------------------------------------------------------------
+    prediction_requests = [
+        ("pvforecast_ac_power", "first", "ffill"),
+        ("elecprice_marketprice_kwh", "first", "ffill"),
+        ("weather_relative_humidity", "mean", "linear"),
+        ("weather_temp_air", "mean", "linear"),
+        ("weather_ghi", "mean", "linear"),
+        ("weather_dni", "mean", "linear"),
+        ("weather_dhi", "mean", "linear"),
+        ("loadforecast_power_w", "first", "ffill"),
+        ("loadakkudoktor_std_power_w", "first", "ffill"),
+        ("loadakkudoktor_mean_power_w", "first", "ffill"),
+    ]
+
+    # ---------------------------------------------------------------------
+    # Fetch all series
+    # ---------------------------------------------------------------------
+    series_list = []
+
     try:
-        params = {
-            "keys": [
-                "pvforecast_ac_power",
-                "elecprice_marketprice_kwh",
-                "weather_relative_humidity",
-                "weather_temp_air",
-                "weather_ghi",
-                "weather_dni",
-                "weather_dhi",
-                "loadforecast_power_w",
-                "loadakkudoktor_std_power_w",
-                "loadakkudoktor_mean_power_w",
-            ],
-        }
-        result = requests.get(f"{server}/v1/prediction/dataframe", params=params, timeout=10)
+        result = requests.get(f"{server}/v1/prediction/keys", timeout=10)
         result.raise_for_status()
-        predictions = PydanticDateTimeDataFrame(**result.json()).to_dataframe()
+        available_keys = set(result.json())
+
+        for options in prediction_requests:
+            key = options[0]
+            if key not in available_keys:
+                continue
+            resample_method = options[1]
+            fill_method = options[2]
+
+            params = {
+                "key": key,
+                "interval": "15 minutes",
+                "processing": "resampled",
+                "resample_method": resample_method,
+                "fill_method": fill_method,
+            }
+
+            result = requests.get(
+                f"{server}/v1/prediction/series",
+                params=params,
+                timeout=10,
+            )
+            # The provider may have changed since the keys were retrieved.
+            if result.status_code == 404:
+                continue
+            result.raise_for_status()
+
+            series = PydanticDateTimeSeries(**result.json()).to_series().rename(key)
+            if not series.dropna().empty:
+                series_list.append(series)
+
     except requests.exceptions.HTTPError as err:
         detail = result.json()["detail"]
         return Error(f"Can not retrieve predictions from {server}: {err}, {detail}")
     except Exception as err:
         return Error(f"Can not retrieve predictions from {server}: {err}")
 
+    # ---------------------------------------------------------------------
+    # Merge into dataframe
+    # ---------------------------------------------------------------------
+    if not series_list:
+        return P("No prediction data available.", cls="text-center")
+
+    predictions = pd.concat(series_list, axis=1).reset_index()
+    predictions = predictions.rename(columns={"index": "date_time"})
+
     # Remove time offset from UTC to get naive local time and make bokeh plot in local time
     date_time_tz = predictions["date_time"].dt.tz
     predictions["date_time"] = pd.to_datetime(predictions["date_time"]).dt.tz_localize(None)
 
-    return Grid(
-        PVForecast(predictions, config, date_time_tz, dark),
-        ElectricityPriceForecast(predictions, config, date_time_tz, dark),
-        WeatherTempAirHumidityForecast(predictions, config, date_time_tz, dark),
-        WeatherIrradianceForecast(predictions, config, date_time_tz, dark),
-        LoadForecast(predictions, config, date_time_tz, dark),
-        cols_max=2,
-    )
+    plots = []
+    for forecast, required_keys in (
+        (PVForecast, {"pvforecast_ac_power"}),
+        (ElectricityPriceForecast, {"elecprice_marketprice_kwh"}),
+        (WeatherTempAirHumidityForecast, {"weather_temp_air", "weather_relative_humidity"}),
+        (WeatherIrradianceForecast, {"weather_ghi", "weather_dni", "weather_dhi"}),
+        (LoadForecast, {"loadforecast_power_w"}),
+    ):
+        if required_keys.issubset(predictions.columns):
+            plots.append(forecast(predictions, config, date_time_tz, dark))
+
+    if not plots:
+        return P("No prediction data available.", cls="text-center")
+    return Grid(*plots, cols_max=2)

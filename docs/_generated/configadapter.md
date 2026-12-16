@@ -87,7 +87,7 @@ The Node-RED adapter sends to HTTP IN nodes.
 
 This is the example flow:
 
-[HTTP In \\<URL\\>] -> [Function (parse payload)] -> [Debug] -> [HTTP Response]
+`[HTTP In <URL>] -> [Function (parse payload)] -> [Debug] -> [HTTP Response]`
 
 There are two URLs that are used:
 
@@ -136,11 +136,12 @@ There are two URLs that are used:
 | ---- | ---- | --------- | ------- | ----------- |
 | config_entity_ids | `Optional[dict[str, str]]` | `rw` | `None` | Mapping of EOS config keys to Home Assistant entity IDs.
 The config key has to be given by a ‘/’-separated path
-e.g. devices/batteries/0/capacity_wh |
+e.g. devices/batteries/battery1/profile_adjustment/nominal_capacity_wh
+Devices are addressed by their device_id. The setting must exist. |
 | device_instruction_entity_ids | `Optional[list[str]]` | `rw` | `None` | Entity IDs for device (resource) instructions to be updated by EOS.
 The device ids (resource ids) have to be prepended by 'sensor.eos_' to build the entity_id.
 E.g. The instruction for device id 'battery1' becomes the entity_id 'sensor.eos_battery1'. |
-| device_measurement_entity_ids | `Optional[dict[str, str]]` | `rw` | `None` | Mapping of EOS measurement keys used by device (resource) simulations to Home Assistant entity IDs. |
+| device_measurement_entity_ids | `Optional[dict[str, str]]` | `rw` | `None` | Mapping of EOS device measurement keys to Home Assistant entity IDs. Registered keys such as 'battery1-soc-factor' are accepted; legacy underscore spellings are resolved when they uniquely match a registered key. |
 | eos_device_instruction_entity_ids | `list[str]` | `ro` | `N/A` | Entity IDs for energy management instructions available at EOS. |
 | eos_solution_entity_ids | `list[str]` | `ro` | `N/A` | Entity IDs for optimization solution available at EOS. |
 | grid_export_emr_entity_ids | `Optional[list[str]]` | `rw` | `None` | Entity ID(s) of export to grid energy meter readings [kWh] |
@@ -164,7 +165,7 @@ E.g. solution key 'battery1_idle_op_mode' becomes the entity_id 'sensor.eos_batt
        "adapter": {
            "homeassistant": {
                "config_entity_ids": {
-                   "devices/batteries/0/capacity_wh": "sensor.battery1_capacity"
+                   "devices/batteries/battery1/profile_adjustment/nominal_capacity_wh": "sensor.battery1_capacity"
                },
                "load_emr_entity_ids": [
                    "sensor.load_energy_total_kwh"
@@ -179,8 +180,8 @@ E.g. solution key 'battery1_idle_op_mode' becomes the entity_id 'sensor.eos_batt
                    "sensor.pv_energy_total_kwh"
                ],
                "device_measurement_entity_ids": {
-                   "ev11_soc_factor": "sensor.ev11_soc_factor",
-                   "battery1_soc_factor": "sensor.battery1_soc_factor"
+                   "ev11-soc-factor": "sensor.ev11_soc_factor",
+                   "battery1-soc-factor": "sensor.battery1_soc_factor"
                },
                "device_instruction_entity_ids": [
                    "sensor.eos_battery1"
@@ -204,7 +205,7 @@ E.g. solution key 'battery1_idle_op_mode' becomes the entity_id 'sensor.eos_batt
        "adapter": {
            "homeassistant": {
                "config_entity_ids": {
-                   "devices/batteries/0/capacity_wh": "sensor.battery1_capacity"
+                   "devices/batteries/battery1/profile_adjustment/nominal_capacity_wh": "sensor.battery1_capacity"
                },
                "load_emr_entity_ids": [
                    "sensor.load_energy_total_kwh"
@@ -219,8 +220,8 @@ E.g. solution key 'battery1_idle_op_mode' becomes the entity_id 'sensor.eos_batt
                    "sensor.pv_energy_total_kwh"
                ],
                "device_measurement_entity_ids": {
-                   "ev11_soc_factor": "sensor.ev11_soc_factor",
-                   "battery1_soc_factor": "sensor.battery1_soc_factor"
+                   "ev11-soc-factor": "sensor.ev11_soc_factor",
+                   "battery1-soc-factor": "sensor.battery1_soc_factor"
                },
                "device_instruction_entity_ids": [
                    "sensor.eos_battery1"

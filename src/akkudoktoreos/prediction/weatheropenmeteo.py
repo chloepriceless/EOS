@@ -10,11 +10,10 @@ from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-import pvlib
 import requests
 from loguru import logger
 
-from akkudoktoreos.core.cache import cache_in_file
+from akkudoktoreos.prediction.predictionabc import cache_request
 from akkudoktoreos.prediction.weatherabc import WeatherDataRecord, WeatherProvider
 from akkudoktoreos.utils.datetimeutil import to_datetime, to_duration
 
@@ -32,21 +31,25 @@ WeatherDataOpenMeteoMapping: List[Tuple[str, Optional[str], Optional[Union[str, 
     ("cloud_cover_low", "Low Clouds (% Sky Obscured)", 1),
     ("cloud_cover_mid", "Medium Clouds (% Sky Obscured)", 1),
     ("cloud_cover_high", "High Clouds (% Sky Obscured)", 1),
-    ("pressure_msl", "Pressure (mb)", 0.01),  # Pa to hPa
+    # Open-Meteo reports pressure in hPa (= mb) and wind in km/h unless other units are requested.
+    ("pressure_msl", "Pressure (mb)", 1),
     ("surface_pressure", None, None),
-    ("wind_speed_10m", "Wind Speed (kmph)", 3.6),  # m/s to km/h
+    ("wind_speed_10m", "Wind Speed (kmph)", 1),
     ("wind_direction_10m", "Wind Direction (°)", 1),
-    ("wind_gusts_10m", "Wind Gust Speed (kmph)", 3.6),  # m/s to km/h
-    ("shortwave_radiation", "Global Horizontal Irradiance (W/m2)", 1),
-    ("direct_radiation", "Direct Normal Irradiance (W/m2)", 1),
-    ("diffuse_radiation", "Diffuse Horizontal Irradiance (W/m2)", 1),
+    ("wind_gusts_10m", None, None),  # no WeatherDataRecord field; not the mean wind speed
+    # Plain radiation variables are means over the preceding hour, and `direct_radiation`
+    # is the beam on the horizontal plane. EOS irradiance is the value at the record time
+    # and DNI the beam on the plane normal to the sun, so the `*_instant` variables are used.
+    ("shortwave_radiation", None, None),
+    ("direct_radiation", None, None),
+    ("diffuse_radiation", None, None),
     ("direct_normal_irradiance", None, None),
     ("global_tilted_irradiance", None, None),
     ("terrestrial_radiation", None, None),
-    ("shortwave_radiation_instant", None, None),
+    ("shortwave_radiation_instant", "Global Horizontal Irradiance (W/m2)", 1),
     ("direct_radiation_instant", None, None),
-    ("diffuse_radiation_instant", None, None),
-    ("direct_normal_irradiance_instant", None, None),
+    ("diffuse_radiation_instant", "Diffuse Horizontal Irradiance (W/m2)", 1),
+    ("direct_normal_irradiance_instant", "Direct Normal Irradiance (W/m2)", 1),
     ("global_tilted_irradiance_instant", None, None),
     ("terrestrial_radiation_instant", None, None),
     ("dew_point_2m", "Dew Point (°C)", 1),
@@ -110,7 +113,7 @@ class WeatherOpenMeteo(WeatherProvider):
         """Return the unique identifier for the Open-Meteo provider."""
         return "OpenMeteo"
 
-    @cache_in_file(with_ttl="1 hour")
+    @cache_request("general/latitude", "general/longitude", "general/timezone", "prediction/hours")
     def _request_forecast(self) -> dict:
         """Fetch weather forecast data from Open-Meteo API.
 
@@ -147,9 +150,9 @@ class WeatherOpenMeteo(WeatherProvider):
                 "wind_speed_10m",
                 "wind_direction_10m",
                 "wind_gusts_10m",
-                "shortwave_radiation",  # GHI
-                "direct_radiation",  # DNI
-                "diffuse_radiation",  # DHI
+                "shortwave_radiation_instant",  # GHI
+                "direct_normal_irradiance_instant",  # DNI
+                "diffuse_radiation_instant",  # DHI
                 "dew_point_2m",
                 "apparent_temperature",
                 "precipitation_probability",
@@ -197,7 +200,7 @@ class WeatherOpenMeteo(WeatherProvider):
         self.update_datetime = to_datetime(in_timezone=self.config.general.timezone)
         return openmeteo_data
 
-    def _description_to_series(self, description: str) -> pd.Series:
+    async def _description_to_series(self, description: str) -> pd.Series:
         """Retrieve a pandas Series corresponding to a weather data description.
 
         This method fetches the key associated with the provided description
@@ -218,10 +221,10 @@ class WeatherOpenMeteo(WeatherProvider):
             error_msg = f"No WeatherDataRecord key for '{description}'"
             logger.error(error_msg)
             raise ValueError(error_msg)
-        series = self.key_to_series(key)
+        series = await self.key_to_raw_series(key)
         return series
 
-    def _description_from_series(self, description: str, data: pd.Series) -> None:
+    async def _description_from_series(self, description: str, data: pd.Series) -> None:
         """Update a weather data with a pandas Series based on its description.
 
         This method fetches the key associated with the provided description
@@ -240,19 +243,21 @@ class WeatherOpenMeteo(WeatherProvider):
             error_msg = f"No WeatherDataRecord key for '{description}'"
             logger.error(error_msg)
             raise ValueError(error_msg)
-        self.key_from_series(key, data)
+        await self.key_from_series(key, data)
 
-    def _update_data(self, force_update: Optional[bool] = False) -> None:
+    async def _update_data(self, force_update: Optional[bool] = False) -> None:
         """Update forecast data in the WeatherDataRecord format.
 
         Retrieves data from Open-Meteo, maps each Open-Meteo field to the corresponding
         `WeatherDataRecord` attribute using `WeatherDataOpenMeteoMapping`, and applies
-        any necessary scaling. Open-Meteo provides direct GHI, DNI, and DHI values which
-        are used directly without additional calculation. The final mapped and processed
-        data is inserted into the sequence as `WeatherDataRecord`.
+        any necessary scaling. Open-Meteo provides GHI, DNI, and DHI at the indicated time
+        (`*_instant`), which are used directly without additional calculation. The final
+        mapped and processed data is inserted into the sequence as `WeatherDataRecord`.
         """
+        import pvlib
+
         # Retrieve Open-Meteo weather data for the given coordinates
-        openmeteo_data = self._request_forecast(force_update=force_update)  # type: ignore
+        openmeteo_data = await self._run_request(self._request_forecast, force_update=force_update)
 
         # Create key mapping from the description
         openmeteo_key_mapping: Dict[str, Tuple[Optional[str], Optional[Union[str, float]]]] = {}
@@ -273,6 +278,12 @@ class WeatherOpenMeteo(WeatherProvider):
         timestamps = hourly_data["time"]
 
         logger.info("Using direct radiation values from Open-Meteo (GHI, DNI, DHI)")
+
+        # A forecast replaces the forecast range already held: records of earlier updates on
+        # other instants (e.g. precipitable water on a run-start grid) must not stay as
+        # valueless rows between the hourly values.
+        first_hour = to_datetime(timestamps[0], in_timezone=self.config.general.timezone)
+        await self.delete_by_datetime(start_datetime=first_hour)
 
         # Process the data for each timestamp
         for idx, timestamp in enumerate(timestamps):
@@ -299,11 +310,11 @@ class WeatherOpenMeteo(WeatherProvider):
 
                 setattr(weather_record, key, value)
 
-            self.insert_by_datetime(weather_record)
+            await self.insert_by_datetime(weather_record)
 
         # Check whether radiation values exist (for logging)
         description_ghi = "Global Horizontal Irradiance (W/m2)"
-        ghi_series = self._description_to_series(description_ghi)
+        ghi_series = await self._description_to_series(description_ghi)
 
         if ghi_series.isnull().all():
             logger.warning("No GHI data received from Open-Meteo")
@@ -313,12 +324,17 @@ class WeatherOpenMeteo(WeatherProvider):
             )
 
         # Add Precipitable Water (PWAT) using PVLib method
+        # Precipitable water on the hourly instants of the response, independent of the run start.
+        hours_start = first_hour
+        hours_end = to_datetime(timestamps[-1], in_timezone=self.config.general.timezone).add(
+            hours=1
+        )
         key = WeatherDataRecord.key_from_description("Temperature (°C)")
         assert key  # noqa: S101
-        temperature = self.key_to_array(
+        temperature = await self.key_to_array(
             key=key,
-            start_datetime=self.ems_start_datetime,
-            end_datetime=self.end_datetime,
+            start_datetime=hours_start,
+            end_datetime=hours_end,
             interval=to_duration("1 hour"),
         )
         if any(x is None or isinstance(x, float) and np.isnan(x) for x in temperature):
@@ -329,10 +345,10 @@ class WeatherOpenMeteo(WeatherProvider):
 
         key = WeatherDataRecord.key_from_description("Relative Humidity (%)")
         assert key  # noqa: S101
-        humidity = self.key_to_array(
+        humidity = await self.key_to_array(
             key=key,
-            start_datetime=self.ems_start_datetime,
-            end_datetime=self.end_datetime,
+            start_datetime=hours_start,
+            end_datetime=hours_end,
             interval=to_duration("1 hour"),
         )
         if any(x is None or isinstance(x, float) and np.isnan(x) for x in humidity):
@@ -346,12 +362,12 @@ class WeatherOpenMeteo(WeatherProvider):
             data=data,
             index=pd.DatetimeIndex(
                 pd.date_range(
-                    start=self.ems_start_datetime,
-                    end=self.end_datetime,
+                    start=hours_start,
+                    end=hours_end,
                     freq="1h",
                     inclusive="left",
                 )
             ),
         )
         description = "Precipitable Water (cm)"
-        self._description_from_series(description, pwat)
+        await self._description_from_series(description, pwat)

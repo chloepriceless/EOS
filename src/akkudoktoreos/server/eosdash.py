@@ -6,9 +6,10 @@ from pathlib import Path
 
 import psutil
 import uvicorn
-from fasthtml.common import Base, FileResponse, JSONResponse
+from fasthtml.common import Base, FileResponse, JSONResponse, Script
 from loguru import logger
 from monsterui.core import FastHTML, Theme
+from monsterui.franken import Div
 from starlette.middleware import Middleware
 from starlette.requests import Request
 
@@ -24,21 +25,27 @@ from akkudoktoreos.server.dash.admin import Admin
 # helpers
 from akkudoktoreos.server.dash.bokeh import BokehJS
 from akkudoktoreos.server.dash.components import Page
-from akkudoktoreos.server.dash.configuration import Configuration
+from akkudoktoreos.server.dash.configuration import Configuration, config_options
 from akkudoktoreos.server.dash.context import (
     IngressMiddleware,
+    display_parameters,
     safe_asset_path,
 )
 from akkudoktoreos.server.dash.footer import Footer
 from akkudoktoreos.server.dash.plan import Plan
 from akkudoktoreos.server.dash.prediction import Prediction
+from akkudoktoreos.server.dash.profile import Profile
+from akkudoktoreos.server.dash.wizard import Wizard
 from akkudoktoreos.server.server import (
-    drop_root_privileges,
     get_default_host,
+    switch_user,
     wait_for_port_free,
 )
 from akkudoktoreos.utils.stringutil import str2bool
 
+# Config is the EOS configuration
+# Config uses sysv args for initialisation
+# sysv host and port is set for EOSdash but expected to be set for EOS
 config_eos = get_config(init=True)
 
 
@@ -194,6 +201,39 @@ if not favicon_filepath.exists():
 hdrs = (
     *BokehJS,
     Theme.green.headers(highlightjs=True),
+    # Keep the scroll position when a control on the page replaces the page content.
+    # Without this the content is shorter for a moment (plots not yet rendered,
+    # sections closed) and the browser clamps the scroll position to the bottom.
+    Script("""
+    (function () {
+        let saved = null;
+        function scroller(el) {
+            for (let e = el.parentElement; e; e = e.parentElement) {
+                const overflowY = getComputedStyle(e).overflowY;
+                if (overflowY === "auto" || overflowY === "scroll") return e;
+            }
+            return document.scrollingElement;
+        }
+        document.addEventListener("htmx:beforeSwap", (evt) => {
+            const target = evt.detail.target;
+            const elt = (evt.detail.requestConfig && evt.detail.requestConfig.elt) || evt.detail.elt;
+            saved = null;
+            // Only for controls inside the page content, navigation still starts at the top
+            if (!target || target.id !== "page-content" || !elt || !target.contains(elt)) return;
+            const s = scroller(target);
+            saved = { target: target, s: s, top: s.scrollTop };
+            target.style.minHeight = target.offsetHeight + "px";
+        });
+        document.addEventListener("htmx:afterSettle", () => {
+            if (!saved) return;
+            const { target, s, top } = saved;
+            saved = null;
+            s.scrollTop = top;
+            // Give the plots time to render before the content may shrink again
+            setTimeout(() => { target.style.minHeight = ""; }, 1500);
+        });
+    })();
+    """),
 )
 
 # The EOSdash application
@@ -201,6 +241,9 @@ app: FastHTML = FastHTML(
     title="EOSdash",  # Default page title
     hdrs=hdrs,  # Additional FT elements to add to <HEAD>
     # htmx=True,  # Include HTMX header?
+    # htmx 2: the wizard passes its step to the configuration cards through inherited hx-vals,
+    # which htmx 4 (the default from python-fasthtml 0.15 on) no longer inherits implicitly.
+    htmx4=False,
     middleware=[Middleware(IngressMiddleware)],
     secret_key=os.getenv("EOS_SERVER__EOSDASH_SESSKEY"),  # Signing key for sessions
 )
@@ -257,11 +300,13 @@ def get_eosdash(request: Request):  # type: ignore
                 "Plan": "/eosdash/plan",
                 "Prediction": "/eosdash/prediction",
                 "Config": "/eosdash/configuration",
+                "Profiles": "/eosdash/profile",
+                "Setup": "/eosdash/wizard",
                 "Admin": "/eosdash/admin",
                 "About": "/eosdash/about",
             },
             About(),
-            Footer(*eos_server()),
+            Footer(*eos_server(), request.url.hostname or "localhost"),
             "/eosdash/footer",
         ),
     )
@@ -277,7 +322,7 @@ def get_eosdash_footer(request: Request):  # type: ignore
     Returns:
         Footer: The Footer component.
     """
-    return Footer(*eos_server())
+    return Footer(*eos_server(), request.url.hostname or "localhost")
 
 
 @app.get("/eosdash/about")
@@ -320,17 +365,35 @@ def post_eosdash_admin(request: Request, data: dict):  # type: ignore
     return Admin(*eos_server(), data)
 
 
+@app.get("/eosdash/configuration/options/{options_source:path}")
+def get_eosdash_configuration_options(  # type: ignore
+    request: Request,
+    options_source: str,
+    search: str = "",
+    select_id: str = "",
+    name: str = "",
+    current: str = "",
+):
+    """Serve a filtered <select> fragment for a select_lazy config field."""
+    return config_options(options_source, search, select_id, name, current)
+
+
 @app.get("/eosdash/configuration")
-def get_eosdash_configuration(request: Request):  # type: ignore
-    """Serve the EOSdash Configuration page.
+def get_eosdash_configuration(request: Request, search: str = "", dark: str = "") -> Div:
+    """Serve the EOSdash Config page.
+
+    The route gives only the search text and the dark mode to the page.
+    Then a GET request cannot change a configuration value.
 
     Args:
         request (Request): The incoming FastHTML request.
+        search (str): The text of the search box. An empty text shows all cards.
+        dark (str): "true" when the browser is in dark mode.
 
     Returns:
-        Configuration: The Configuration page component.
+        Div: The Config page component.
     """
-    return Configuration(*eos_server())
+    return Configuration(*eos_server(), {"search": search, "dark": dark})
 
 
 @app.put("/eosdash/configuration")
@@ -342,8 +405,11 @@ def put_eosdash_configuration(request: Request, data: dict):  # type: ignore
         data (dict): Dictionary containing 'key' and 'value' to trigger configuration update.
 
     Returns:
-        Configuration: The Configuration page component with updated configuration.
+        Configuration: The Configuration page component with updated configuration, or the
+            setup wizard if the update was sent from the wizard.
     """
+    if data.get("wizard_step"):
+        return Wizard(*eos_server(), data)
     return Configuration(*eos_server(), data)
 
 
@@ -361,18 +427,74 @@ def post_eosdash_configuration(request: Request, data: dict):  # type: ignore
     return Configuration(*eos_server(), data)
 
 
+@app.get("/eosdash/profile")
+def get_eosdash_profile(request: Request, data: dict):  # type: ignore
+    """Serve the EOSdash battery profile page.
+
+    Args:
+        request (Request): The incoming FastHTML request.
+        data (dict): Optional query data (e.g. dark mode). Actions are left out.
+
+    Returns:
+        Profile: The battery profile page component.
+    """
+    return Profile(*eos_server(), display_parameters(data, "kind", "profile_name", "dark"))
+
+
+@app.post("/eosdash/profile")
+def post_eosdash_profile(request: Request, data: dict):  # type: ignore
+    """Run an action of the battery profile page (select, save, save as, delete).
+
+    Args:
+        request (Request): The incoming FastHTML request.
+        data (dict): User-submitted data from the battery profile page.
+
+    Returns:
+        Profile: The battery profile page component.
+    """
+    return Profile(*eos_server(), data)
+
+
+@app.get("/eosdash/wizard")
+def get_eosdash_wizard(request: Request, data: dict):  # type: ignore
+    """Serve the EOSdash setup wizard.
+
+    Args:
+        request (Request): The incoming FastHTML request.
+        data (dict): Optional query data, the step to show in 'wizard_step'. Actions are left out.
+
+    Returns:
+        Wizard: The setup wizard page component.
+    """
+    return Wizard(*eos_server(), display_parameters(data, "wizard_step"))
+
+
+@app.post("/eosdash/wizard")
+def post_eosdash_wizard(request: Request, data: dict):  # type: ignore
+    """Provide control data to the setup wizard.
+
+    Args:
+        request (Request): The incoming FastHTML request.
+        data (dict): User-submitted data from the setup wizard.
+
+    Returns:
+        Wizard: The setup wizard page component.
+    """
+    return Wizard(*eos_server(), data)
+
+
 @app.get("/eosdash/plan")
 def get_eosdash_plan(request: Request, data: dict):  # type: ignore
     """Serve the EOSdash Plan page.
 
     Args:
         request (Request): The incoming FastHTML request.
-        data (dict): Optional query data.
+        data (dict): Optional query data. Actions are left out.
 
     Returns:
         Plan: The Plan page component.
     """
-    return Plan(*eos_server(), data)
+    return Plan(*eos_server(), display_parameters(data, "dark", "open", "close"))
 
 
 @app.post("/eosdash/plan")
@@ -390,17 +512,18 @@ def post_eosdash_plan(request: Request, data: dict):  # type: ignore
 
 
 @app.get("/eosdash/prediction")
-def get_eosdash_prediction(request: Request, data: dict):  # type: ignore
+def get_eosdash_prediction(request: Request, data: dict) -> str:
     """Serve the EOSdash Prediction page.
 
     Args:
         request (Request): The incoming FastHTML request.
-        data (dict): Optional query data.
+        data (dict): Optional query data, for example dark mode.
+            The route gives the page only the dark mode.
 
     Returns:
         Prediction: The Prediction page component.
     """
-    return Prediction(*eos_server(), data)
+    return Prediction(*eos_server(), display_parameters(data, "dark"))
 
 
 @app.get("/eosdash/health")
@@ -440,10 +563,10 @@ def get_eosdash_assets(request: Request, filepath: str):  # type: ignore
     try:
         asset_filepath = safe_asset_path(filepath)
     except ValueError:
-        return {"error": "Forbidden"}, 403
+        return JSONResponse({"error": "Forbidden"}, status_code=403)
 
     if not asset_filepath.exists() or not asset_filepath.is_file():
-        return {"error": "File not found"}, 404
+        return JSONResponse({"error": "File not found"}, status_code=404)
 
     return FileResponse(path=asset_filepath)
 
@@ -472,7 +595,7 @@ def run_eosdash() -> None:
         run_as_user = None
 
     # Drop root privileges if running as root
-    drop_root_privileges(run_as_user=run_as_user)
+    switch_user(run_as_user=run_as_user)
 
     # Wait for EOSdash port to be free - e.g. in case of restart
     wait_for_port_free(config_eosdash["eosdash_port"], timeout=120, waiting_app_name="EOSdash")

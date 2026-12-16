@@ -18,12 +18,13 @@ from datetime import (  # Don't use akkudoktoreos.utils.datetimeutil (-> pendulu
     timezone,
 )
 from fnmatch import fnmatch
+from importlib.metadata import Distribution
 from pathlib import Path
 from typing import Optional
 
 # For development add `.dev` to previous release
 # For release omit `.dev`.
-VERSION_BASE = "0.3.0.dev"
+VERSION_BASE = "0.4.0.dev"
 
 # Project hash of relevant files
 HASH_EOS = ""
@@ -33,6 +34,15 @@ VERSION_DEV_HASH_PRECISION = 8
 
 # File to hold the date of the latest commit.
 VERSION_DATE_FILE = Path(__file__).parent / "_version_date.py"
+
+# Format of VERSION_DATE in VERSION_DATE_FILE (UTC)
+VERSION_DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+# Format of the date digits in dev versions; dev versions resolve the date to the hour
+VERSION_DATE_DEV_FORMAT = "%y%m%d%H"
+
+# Assignment of VERSION_DATE in VERSION_DATE_FILE
+VERSION_DATE_PATTERN = re.compile(r'^VERSION_DATE\s*=\s*"(?P<date>[^"]+)"', re.MULTILINE)
 
 # Hashing configuration
 DIR_PACKAGE_ROOT = Path(__file__).resolve().parent.parent
@@ -197,6 +207,67 @@ def hash_tree(
     return digest, files
 
 
+# ------------------------
+# Version date file format
+# ------------------------
+
+
+def version_date_utc(version_date: datetime) -> datetime:
+    """Return a version date in UTC.
+
+    Args:
+        version_date: Version date; a naive datetime is taken as UTC, not converted.
+
+    Returns:
+        The version date in UTC.
+    """
+    if version_date.tzinfo is None:
+        version_date = version_date.replace(tzinfo=timezone.utc)
+    return version_date.astimezone(timezone.utc)
+
+
+def version_date_digits(version_date: datetime) -> str:
+    """Return the date digits a version date gives in a dev version.
+
+    Args:
+        version_date: Version date; a naive datetime is taken as UTC.
+
+    Returns:
+        The UTC date in VERSION_DATE_DEV_FORMAT, e.g. ``"26111214"``.
+    """
+    return version_date_utc(version_date).strftime(VERSION_DATE_DEV_FORMAT)
+
+
+def format_version_date_file(version_date: datetime) -> str:
+    """Return the content of VERSION_DATE_FILE for a version date.
+
+    Args:
+        version_date: Version date; a naive datetime is taken as UTC.
+
+    Returns:
+        The file content: one line, e.g. ``VERSION_DATE = "2026-11-12T14:28:49Z"``.
+    """
+    return f'VERSION_DATE = "{version_date_utc(version_date).strftime(VERSION_DATE_FORMAT)}"\n'
+
+
+def parse_version_date_file(content: str) -> Optional[datetime]:
+    """Return the version date stored in the content of VERSION_DATE_FILE.
+
+    Args:
+        content: Content of a version date file.
+
+    Returns:
+        The stored date in UTC, or None if the content holds no valid date.
+    """
+    match = VERSION_DATE_PATTERN.search(content)
+    if match is None:
+        return None
+    try:
+        return version_date_utc(datetime.fromisoformat(match.group("date")))
+    except ValueError:
+        return None
+
+
 def newest_commit_or_dirty_datetime(files: list[Path]) -> datetime:
     """Return the newest relevant datetime for the given files in UTC.
 
@@ -249,16 +320,11 @@ def newest_commit_or_dirty_datetime(files: list[Path]) -> datetime:
     # Fallback to VERSION_DATE_FILE
     if VERSION_DATE_FILE.exists():
         try:
-            ns: dict[str, str] = {}
-            exec(VERSION_DATE_FILE.read_text(), {}, ns)  # noqa: S102
-            date_str = ns.get("VERSION_DATE")
-            if date_str:
-                dt = datetime.fromisoformat(date_str)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)  # treat naive as UTC, don't convert
-                return dt.astimezone(timezone.utc)
-        except Exception:  # noqa: S110
-            pass
+            stored_date = parse_version_date_file(VERSION_DATE_FILE.read_text(encoding="utf-8"))
+        except OSError:
+            stored_date = None
+        if stored_date is not None:
+            return stored_date
 
     raise RuntimeError("This should not happen - No version date info available")
 
@@ -276,7 +342,7 @@ def _version_date_hash() -> tuple[datetime, str]:
     Returns:
         lattest commit date and SHA256 hash of the project files
     """
-    if not str(DIR_PACKAGE_ROOT).endswith("src/akkudoktoreos"):
+    if DIR_PACKAGE_ROOT.parts[-2:] != ("src", "akkudoktoreos"):  # check path Windows friendly
         error_msg = f"DIR_PACKAGE_ROOT does not end with src/akkudoktoreos: {DIR_PACKAGE_ROOT}"
         raise ValueError(error_msg)
 
@@ -305,6 +371,14 @@ def _version_calculate() -> str:
     Returns:
         Full version string
     """
+    # Wheels carry the version calculated at build time in their metadata.
+    wheel_metadata = next(DIR_PACKAGE_ROOT.parent.glob("akkudoktor_eos-*.dist-info"), None)
+    if wheel_metadata is not None:
+        return Distribution.at(wheel_metadata).version
+    # An sdist already has its final version, including the original commit date.
+    source_root = DIR_PACKAGE_ROOT.parents[1]
+    if (source_root / "PKG-INFO").is_file():
+        return Distribution.at(source_root).version
     if VERSION_BASE.endswith(".dev"):
         # After dev only digits are allowed - convert hexdigest to digits
         version_date, version_hash = _version_date_hash()
@@ -312,7 +386,7 @@ def _version_calculate() -> str:
         hash_digits = str(hash_value % (10**VERSION_DEV_HASH_PRECISION)).zfill(
             VERSION_DEV_HASH_PRECISION
         )
-        date_digits = version_date.strftime("%y%m%d%H") if version_date else "00000000"
+        date_digits = version_date_digits(version_date) if version_date else "00000000"
         return f"{VERSION_BASE}{date_digits}{hash_digits}"
     else:
         # Release version - use base as-is
@@ -323,8 +397,15 @@ def _version_calculate() -> str:
 # Project version information
 # ---------------------------
 
-# The version
-__version__ = _version_calculate()
+# Home Assistant passes the add-on's config.yaml version as BUILD_VERSION. A
+# Docker build without a concrete version uses "dev" (or a branch name), so
+# keep the source-derived version in that case.
+_build_version = os.getenv("EOS_BUILD_VERSION", "")
+__version__ = (
+    _build_version
+    if re.fullmatch(r"\d+\.\d+\.\d+(?:rc[1-9]\d*)?(?:\.dev\d+)?", _build_version)
+    else _version_calculate()
+)
 
 
 # -------------------
@@ -335,6 +416,7 @@ __version__ = _version_calculate()
 VERSION_RE = re.compile(
     r"""
     ^(?P<base>\d+\.\d+\.\d+)       # x.y.z
+    (?P<rc>rc[1-9]\d*)?            # optional release candidate
     (?:\.dev                       # literal '.dev' for development versions
         (?P<date>\d{8})            # 8-digit date: YYMMDDHH
         (?P<hash>[a-f0-9]+)?       # hex hash
@@ -350,17 +432,18 @@ def version() -> dict[str, Optional[str]]:
 
     The version string shall be of the form:
         x.y.z
-        x.y.z.dev
-        x.y.z.dev<date><hash>
+        x.y.zrcN
+        x.y.z[rcN].dev<date><hash>
 
     Returns:
         .. code-block:: python
 
             {
-                "version": "0.2.0.dev.a96a65",
-                "base": "x.y.z",
-                "dev": "dev" or None,
-                "hash": "<hash>" or None,
+                "version": "0.4.0rc4",
+                "base": "0.4.0",
+                "rc": "rc4",
+                "date": None,
+                "hash": None,
             }
     """
     global __version__
@@ -370,6 +453,8 @@ def version() -> dict[str, Optional[str]]:
         raise ValueError(f"Invalid version format: {__version__}")  # Fixed: was 'version'
 
     info = match.groupdict()
+    if info["rc"] is None:
+        del info["rc"]
     info["version"] = __version__
 
     return info

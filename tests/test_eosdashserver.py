@@ -8,6 +8,7 @@ import pytest
 import requests
 from bs4 import BeautifulSoup
 
+from akkudoktoreos.server.dash import context
 from akkudoktoreos.server.dash.context import EOSDASH_ROOT, ROOT_PATH, request_url_for
 
 # -----------------------------------------------------
@@ -91,6 +92,8 @@ def collect_testable_routes(app):
             continue
         if path.endswith(".js") or path.endswith(".css"):
             continue
+        if "{" in path:  # needs parameters, e.g. the name of an asset
+            continue
 
         urls.append(path)
     return sorted(set(urls))
@@ -133,6 +136,8 @@ class TestEOSDash:
 
     def test_ingress_safe_links(self, server_setup_for_class, monkeypatch, tmp_path):
         base = server_setup_for_class["eosdash_server"]
+        # The fixture waits for EOS only; EOS starts EOSdash after its own startup.
+        self._assert_server_alive(base, server_setup_for_class["timeout"])
 
         with patch("akkudoktoreos.server.dash.context.ROOT_PATH", "/api/hassio_ingress/TOKEN/"):
             eos_dir = tmp_path
@@ -192,9 +197,12 @@ class TestEOSDash:
             f"root_path={root_path}, path={path}, expected={expected}, got={result}"
         )
 
-        # Test fallback to global var
-        with patch("akkudoktoreos.server.dash.context.ROOT_PATH", root_path):
+        # Test fallback to the root path of the current request
+        token = context._request_root_path.set(root_path)
+        try:
             result = request_url_for(path, root_path = None)
+        finally:
+            context._request_root_path.reset(token)
 
         assert result == expected, (
             f"URL rewriting mismatch. "

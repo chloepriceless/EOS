@@ -28,8 +28,11 @@ develop/getting_started.md
 
 develop/CONTRIBUTING.md
 develop/install.md
+akkudoktoreos/setup.md
 akkudoktoreos/configuration.md
 develop/update.md
+akkudoktoreos/upgrade-ohmrakel42.md
+akkudoktoreos/smalldevices.md
 develop/revert.md
 akkudoktoreos/adapter/adapterhomeassistant.md
 akkudoktoreos/adapter/adapternodered.md
@@ -45,8 +48,10 @@ akkudoktoreos/configuration.md
 akkudoktoreos/configtimewindow.md
 akkudoktoreos/optimpost.md
 akkudoktoreos/optimauto.md
+akkudoktoreos/optimohmrakel42.md
 akkudoktoreos/resource.md
 akkudoktoreos/prediction.md
+akkudoktoreos/pvakkuadapt.md
 akkudoktoreos/measurement.md
 akkudoktoreos/integration.md
 akkudoktoreos/logging.md
@@ -62,7 +67,10 @@ akkudoktoreos/api.rst
 :caption: Development
 
 develop/develop.md
+develop/ai.md
 develop/release.md
+develop/async.md
+adr/index.md
 develop/CHANGELOG.md
 
 ```

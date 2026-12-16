@@ -1,13 +1,17 @@
+import json
+import threading
 import traceback
+import urllib.request
 from asyncio import Lock, get_running_loop
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from enum import StrEnum
-from functools import partial
-from typing import ClassVar, Optional
+from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Sequence
 
 from loguru import logger
 from pydantic import computed_field
 
+from akkudoktoreos.config.configabc import OHMRAKEL42_ALGORITHM_NAME
 from akkudoktoreos.core.cache import CacheEnergyManagementStore
 from akkudoktoreos.core.coreabc import (
     AdapterMixin,
@@ -18,13 +22,16 @@ from akkudoktoreos.core.coreabc import (
 from akkudoktoreos.core.emplan import EnergyManagementPlan
 from akkudoktoreos.core.emsettings import EnergyManagementMode
 from akkudoktoreos.core.pydantic import PydanticBaseModel
-from akkudoktoreos.optimization.genetic.genetic import GeneticOptimization
-from akkudoktoreos.optimization.genetic.geneticparams import (
-    GeneticOptimizationParameters,
-)
-from akkudoktoreos.optimization.genetic.geneticsolution import GeneticSolution
 from akkudoktoreos.optimization.optimization import OptimizationSolution
+from akkudoktoreos.optimization.solutionmodel import Ohmrakel42Solution
+from akkudoktoreos.thermal.thermalmodels import ThermalPlan
 from akkudoktoreos.utils.datetimeutil import DateTime, to_datetime
+
+if TYPE_CHECKING:
+    # The device by device optimizer is imported on first use (it needs numba).
+    from akkudoktoreos.optimization.planner import WarmStart
+    from akkudoktoreos.optimization.request import PlanningRequest
+    from akkudoktoreos.optimization.solution import PlanningOutcome
 
 # The executor to execute the CPU heavy energy management run
 executor = ThreadPoolExecutor(max_workers=1)
@@ -49,6 +56,56 @@ async def ems_manage_energy() -> None:
     await EnergyManagement().run()
 
 
+class PredictionUpdateError(RuntimeError):
+    """An explicitly requested prediction update failed.
+
+    The message names no cause, which may hold credentials, e.g. in the URL of a provider. The
+    cause is in the log.
+    """
+
+
+NOTIFY_TIMEOUT_SECONDS = 5.0
+_notify_failing = False
+
+
+def _post_notification(url: str, event: dict) -> None:
+    """POST one event; log a failure once per failure streak, not every run."""
+    global _notify_failing
+    # The scheme is restricted to http(s) by the notify_url setting.
+    request = urllib.request.Request(  # noqa: S310
+        url,
+        data=json.dumps(event).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=NOTIFY_TIMEOUT_SECONDS) as response:  # noqa: S310
+            response.read()
+    except Exception as exc:
+        if not _notify_failing:
+            logger.warning("Optimization notification to {} failed: {}", url, exc)
+        _notify_failing = True
+        return
+    if _notify_failing:
+        logger.info("Optimization notification to {} works again.", url)
+    _notify_failing = False
+
+
+def notify_optimization_completed(url: Optional[str], event: dict) -> Optional[threading.Thread]:
+    """Tell ``ems.notify_url`` that a new solution is available.
+
+    Runs in a background thread so a slow or unreachable receiver never delays
+    the energy management run.
+    """
+    if not url:
+        return None
+    thread = threading.Thread(
+        target=_post_notification, args=(url, event), name="eos-notify", daemon=True
+    )
+    thread.start()
+    return thread
+
+
 class EnergyManagement(
     SingletonMixin, ConfigMixin, PredictionMixin, AdapterMixin, PydanticBaseModel
 ):
@@ -56,6 +113,7 @@ class EnergyManagement(
 
     # Start datetime.
     _start_datetime: ClassVar[Optional[DateTime]] = None
+    _observation_datetime: ClassVar[Optional[DateTime]] = None
 
     # last run datetime. Used by energy management task
     _last_run_datetime: ClassVar[Optional[DateTime]] = None
@@ -69,9 +127,15 @@ class EnergyManagement(
     # opimization solution of the latest energy management run
     _optimization_solution: ClassVar[Optional[OptimizationSolution]] = None
 
-    # Solution of the genetic algorithm of latest energy management run with optimization
-    # For classic API
-    _genetic_solution: ClassVar[Optional[GeneticSolution]] = None
+    # Solution of the device by device algorithm of latest energy management run with optimization
+    _ohmrakel42_solution: ClassVar[Optional[Ohmrakel42Solution]] = None
+    _planning_outcome: ClassVar[Optional["PlanningOutcome"]] = None
+
+    # Thermal plans (one per heat source) of the latest device by device run
+    _thermal_plans: ClassVar[list[ThermalPlan]] = []
+
+    # Plan of the latest device by device run, the start of the next one
+    _ohmrakel42_warm_start: ClassVar[Optional["WarmStart"]] = None
 
     # energy management lock (for energy management run)
     _run_lock: ClassVar[Lock] = Lock()
@@ -81,7 +145,7 @@ class EnergyManagement(
     def start_datetime(self) -> DateTime:
         """The starting datetime of the current or latest energy management."""
         if EnergyManagement._start_datetime is None:
-            EnergyManagement.set_start_datetime()
+            return EnergyManagement.set_start_datetime()
         return EnergyManagement._start_datetime
 
     @computed_field  # type: ignore[prop-decorator]
@@ -90,25 +154,43 @@ class EnergyManagement(
         """The datetime the last energy management was run."""
         return EnergyManagement._last_run_datetime
 
+    @property
+    def observation_datetime(self) -> DateTime:
+        """Unrounded run time used to assess the freshness of runtime measurements."""
+        return EnergyManagement._observation_datetime or self.start_datetime
+
     @classmethod
-    def set_start_datetime(cls, start_datetime: Optional[DateTime] = None) -> DateTime:
+    def set_start_datetime(
+        cls, start_datetime: Optional[DateTime] = None, interval_seconds: Optional[int] = None
+    ) -> DateTime:
         """Set the start datetime for the next energy management run.
 
         If no datetime is provided, the current datetime is used.
 
-        The start datetime is always rounded down to the nearest hour
-        (i.e., setting minutes, seconds, and microseconds to zero).
+        The start is rounded down to the selected algorithm slot using elapsed
+        time, retaining the correct offset during repeated DST hours.
 
         Args:
             start_datetime (Optional[DateTime]): The datetime to set as the start.
                 If None, the current datetime is used.
+            interval_seconds: Explicit slot duration; otherwise use the configured interval.
 
         Returns:
             DateTime: The adjusted start datetime.
         """
         if start_datetime is None:
             start_datetime = to_datetime()
-        cls._start_datetime = start_datetime.set(minute=0, second=0, microsecond=0)
+        cls._observation_datetime = start_datetime
+        if interval_seconds is None:
+            interval_seconds = cls.config.optimization.interval_sec
+        if interval_seconds not in (900, 3600):
+            raise ValueError("Optimization slots must be 900 or 3600 seconds.")
+        midnight = start_datetime.start_of("day").int_timestamp
+        elapsed = start_datetime.int_timestamp - midnight
+        cls._start_datetime = to_datetime(
+            midnight + (elapsed // interval_seconds) * interval_seconds,
+            in_timezone=start_datetime.timezone_name,
+        )
         return cls._start_datetime
 
     @classmethod
@@ -139,29 +221,73 @@ class EnergyManagement(
         return cls._optimization_solution
 
     @classmethod
-    def genetic_solution(cls) -> Optional[GeneticSolution]:
-        """Get the latest solution of the genetic algorithm.
-
-        Returns:
-            Optional[GeneticSolution]: The latest solution of the genetic algorithm.
-        """
-        return cls._genetic_solution
+    def planning_outcome(cls) -> Optional["PlanningOutcome"]:
+        """Get the latest successful configuration-based planning outcome."""
+        return cls._planning_outcome
 
     @classmethod
-    def _run(
-        cls,
-        start_datetime: DateTime,
-        mode: EnergyManagementMode,
-        genetic_parameters: Optional[GeneticOptimizationParameters] = None,
-        genetic_individuals: Optional[int] = None,
-        genetic_seed: Optional[int] = None,
+    def ohmrakel42_solution(cls) -> Optional[Ohmrakel42Solution]:
+        """Get the latest OHMRAKEL42 solution."""
+        return cls._ohmrakel42_solution
+
+    @classmethod
+    def thermal_plans(cls) -> list[ThermalPlan]:
+        """Get the thermal plans (one per heat source) of the latest device by device run."""
+        return list(cls._thermal_plans)
+
+    async def update_prediction_provider(
+        self,
+        provider_id: str,
         force_enable: Optional[bool] = False,
         force_update: Optional[bool] = False,
     ) -> None:
+        """Update the data of one prediction provider, no other provider and no adapter.
+
+        Args:
+            provider_id (str): ID of the provider to update.
+            force_enable (bool, optional): If True, updates the provider even if it is disabled.
+                Otherwise nothing is done for a disabled provider.
+            force_update (bool, optional): If True, forces data to be refreshed even if a cached
+                version is still valid.
+
+        Raises:
+            ValueError: If the provider is unknown.
+            PredictionUpdateError: If the provider fails.
+        """
+        provider = self.prediction.provider_by_id(provider_id)
+        # Ensure there is only one optimization/ energy management run at a time
+        async with EnergyManagement._run_lock:
+            EnergyManagement._stage = EnergyManagementStage.FORECAST_RETRIEVAL
+            try:
+                self.set_start_datetime(to_datetime(in_timezone=self.config.general.timezone))
+                # The results of the last run may depend on the former data.
+                CacheEnergyManagementStore().clear()
+                async with self.prediction._container_lock:
+                    await provider.update_data(force_enable=force_enable, force_update=force_update)
+            except Exception as e:
+                trace = "".join(traceback.TracebackException.from_exception(e).format())
+                logger.error(f"Prediction provider {provider_id} update failed:\n{e}\n{trace}")
+                raise PredictionUpdateError(
+                    f"Prediction provider '{provider_id}' failed, see the EOS log."
+                ) from None
+            finally:
+                EnergyManagement._stage = EnergyManagementStage.IDLE
+
+    async def run(
+        self,
+        start_datetime: Optional[DateTime] = None,
+        mode: Optional[EnergyManagementMode] = None,
+        ohmrakel42_request: Optional["PlanningRequest"] = None,
+        changed_devices: Optional[Sequence[str]] = None,
+        binary_discharge: bool = False,
+        include_outcome: bool = False,
+        force_enable: Optional[bool] = False,
+        force_update: Optional[bool] = False,
+        before_publish: Optional[Callable[["PlanningOutcome"], None]] = None,
+    ) -> "Ohmrakel42Solution | PlanningOutcome | None":
         """Run the energy management.
 
         This method initializes the energy management run by setting its
-
         start datetime, updating predictions, and optionally starting
         optimization depending on the selected mode or configuration.
 
@@ -171,187 +297,190 @@ class EnergyManagement(
                 - "OPTIMIZATION": Runs the optimization process.
                 - "PREDICTION": Updates the forecast without optimization.
                 - "DISABLED": Does not run.
-            genetic_parameters (GeneticOptimizationParameters, optional): The
-                parameter set for the genetic algorithm. If not provided, it will
-                be constructed based on the current configuration and predictions.
-            genetic_individuals (int, optional): The number of individuals for the
-                genetic algorithm. Defaults to the algorithm's internal default (400)
-                if not specified.
-            genetic_seed (int, optional): The seed for the genetic algorithm. Defaults
-                to the algorithm's internal random seed if not specified.
-            force_enable (bool, optional): If True, bypasses any disabled state
-                to force the update process. This is mostly applicable to
-                prediction providers.
-            force_update (bool, optional): If True, forces data to be refreshed
-                even if a cached version is still valid.
-
-        Returns:
-            None
-        """
-        # Ensure there is only one optimization/ energy management run at a time
-        if not mode in EnergyManagementMode._value2member_map_:
-            raise ValueError(f"Unknown energy management mode {mode}.")
-        if mode == EnergyManagementMode.DISABLED:
-            return
-
-        logger.info("Starting energy management run.")
-
-        cls._stage = EnergyManagementStage.DATA_ACQUISITION
-
-        # Remember/ set the start datetime of this energy management run.
-        # None leads
-        cls.set_start_datetime(start_datetime)
-
-        # Throw away any memory cached results of the last energy management run.
-        CacheEnergyManagementStore().clear()
-
-        # Do data aquisition by adapters
-        try:
-            cls.adapter.update_data(force_enable)
-        except Exception as e:
-            trace = "".join(traceback.TracebackException.from_exception(e).format())
-            error_msg = f"Adapter update failed - phase {cls._stage}:\n{e}\n{trace}"
-            logger.error(error_msg)
-
-        cls._stage = EnergyManagementStage.FORECAST_RETRIEVAL
-
-        if mode == EnergyManagementMode.PREDICTION:
-            # Update the predictions
-            cls.prediction.update_data(force_enable=force_enable, force_update=force_update)
-            logger.info("Energy management run done (predictions updated)")
-            cls._stage = EnergyManagementStage.IDLE
-            return
-
-        # Prepare optimization parameters
-        # This also creates default configurations for missing values and updates the predictions
-        logger.info(
-            "Starting energy management prediction update and optimzation parameter preparation."
-        )
-        if genetic_parameters is None:
-            genetic_parameters = GeneticOptimizationParameters.prepare()
-
-        if not genetic_parameters:
-            logger.error(
-                "Energy management run canceled. Could not prepare optimisation parameters."
-            )
-            cls._stage = EnergyManagementStage.IDLE
-            return
-
-        cls._stage = EnergyManagementStage.OPTIMIZATION
-        logger.info("Starting energy management optimization.")
-
-        # Take values from config if not given
-        if genetic_individuals is None:
-            genetic_individuals = cls.config.optimization.genetic.individuals
-        if genetic_seed is None:
-            genetic_seed = cls.config.optimization.genetic.seed
-
-        if cls._start_datetime is None:  # Make mypy happy - already set by us
-            raise RuntimeError("Start datetime not set.")
-
-        try:
-            optimization = GeneticOptimization(
-                verbose=bool(cls.config.server.verbose),
-                fixed_seed=genetic_seed,
-            )
-            solution = optimization.optimierung_ems(
-                start_hour=cls._start_datetime.hour,
-                parameters=genetic_parameters,
-                ngen=genetic_individuals,
-            )
-        except:
-            logger.exception("Energy management optimization failed.")
-            cls._stage = EnergyManagementStage.IDLE
-            return
-
-        cls._stage = EnergyManagementStage.CONTROL_DISPATCH
-
-        # Make genetic solution public
-        cls._genetic_solution = solution
-
-        # Make optimization solution public
-        cls._optimization_solution = solution.optimization_solution()
-
-        # Make plan public
-        cls._plan = solution.energy_management_plan()
-
-        logger.debug("Energy management genetic solution:\n{}", cls._genetic_solution)
-        logger.debug("Energy management optimization solution:\n{}", cls._optimization_solution)
-        logger.debug("Energy management plan:\n{}", cls._plan)
-        logger.info("Energy management run done (optimization updated)")
-
-        # Do control dispatch by adapters
-        try:
-            cls.adapter.update_data(force_enable)
-        except Exception as e:
-            trace = "".join(traceback.TracebackException.from_exception(e).format())
-            error_msg = f"Adapter update failed - phase {cls._stage}:\n{e}\n{trace}"
-            logger.error(error_msg)
-
-        # Remember energy run datetime.
-        EnergyManagement._last_run_datetime = to_datetime()
-
-        # energy management run finished
-        cls._stage = EnergyManagementStage.IDLE
-
-    async def run(
-        self,
-        start_datetime: Optional[DateTime] = None,
-        mode: Optional[EnergyManagementMode] = None,
-        genetic_parameters: Optional[GeneticOptimizationParameters] = None,
-        genetic_individuals: Optional[int] = None,
-        genetic_seed: Optional[int] = None,
-        force_enable: Optional[bool] = False,
-        force_update: Optional[bool] = False,
-    ) -> None:
-        """Run the energy management.
-
-        This method initializes the energy management run by setting its
-        start datetime, updating predictions, and optionally starting
-        optimization depending on the selected mode or configuration.
-
-        Args:
-            start_datetime (DateTime, optional): The starting timestamp
-                of the energy management run. Defaults to the current datetime
-                if not provided.
-            mode (EnergyManagementMode, optional): The management mode to use. Must be one of:
-                - "OPTIMIZATION": Runs the optimization process.
-                - "PREDICTION": Updates the forecast without optimization.
 
                 Defaults to the mode defined in the current configuration.
-            genetic_parameters (GeneticOptimizationParameters, optional): The
-                parameter set for the genetic algorithm. If not provided, it will
-                be constructed based on the current configuration and predictions.
-            genetic_individuals (int, optional): The number of individuals for the
-                genetic algorithm. Defaults to the algorithm's internal default (400)
-                if not specified.
-            genetic_seed (int, optional): The seed for the genetic algorithm. Defaults
-                to the algorithm's internal random seed if not specified.
+            ohmrakel42_request (PlanningRequest, optional): Runtime values (state of charge,
+                forecasts, blocks, absences) for the `OHMRAKEL42` algorithm. Everything else
+                is resolved from the current configuration and predictions.
+            changed_devices (Sequence[str], optional): Ids of devices an event concerns
+                (for example a vehicle that leaves earlier). The `OHMRAKEL42` algorithm plans
+                them first, starting from the last plan. An unknown id is an error.
+            include_outcome: Include the simulation and plan for callers translating the result.
+            binary_discharge: Limit discharge to on/off for compatibility clients.
             force_enable (bool, optional): If True, bypasses any disabled state
                 to force the update process. This is mostly applicable to
                 prediction providers.
             force_update (bool, optional): If True, forces data to be refreshed
                 even if a cached version is still valid.
+            before_publish: Called with the outcome before it is published, e.g. to build a
+                response from it. It must only read the outcome. If it raises, nothing is
+                published or dispatched. It blocks the event loop, so it has to be short.
 
         Returns:
-            None
+            The native optimization solution produced by this run, or None when
+            no optimization completed. Previous successful results remain available
+            through the solution getters after an aborted run.
+
+        Raises:
+            PredictionUpdateError: If `mode` is given as "PREDICTION" and an enabled provider
+                fails. The other providers are updated nevertheless.
         """
-        async with self._run_lock:
-            loop = get_running_loop()
-            # Create a partial function with parameters "baked in"
-            if start_datetime is None:
-                start_datetime = to_datetime()
+        prediction_requested = mode == EnergyManagementMode.PREDICTION
+        async with EnergyManagement._run_lock:
             if mode is None:
                 mode = self.config.ems.mode
-            func = partial(
-                EnergyManagement._run,
-                start_datetime=start_datetime,
-                mode=mode,
-                genetic_parameters=genetic_parameters,
-                genetic_individuals=genetic_individuals,
-                genetic_seed=genetic_seed,
-                force_enable=force_enable,
-                force_update=force_update,
+
+            if mode not in EnergyManagementMode._value2member_map_:
+                raise ValueError(f"Unknown energy management mode {mode}.")
+            if mode == EnergyManagementMode.DISABLED:
+                logger.info("Energy management run disabled.")
+                return None
+
+            logger.info("Starting energy management run.")
+
+            # --- Data Aquisition ---
+            EnergyManagement._stage = EnergyManagementStage.DATA_ACQUISITION
+
+            # Remember/ set the start datetime of this energy management run.
+            # None leads to current time as start datetime
+            if start_datetime is None:
+                start_datetime = to_datetime(in_timezone=self.config.general.timezone)
+            self.set_start_datetime(start_datetime)
+
+            # Throw away any memory cached results of the last energy management run.
+            CacheEnergyManagementStore().clear()
+
+            # --- Adapter update     ---
+            try:
+                await self.adapter.update_data(force_enable)
+            except Exception as e:
+                trace = "".join(traceback.TracebackException.from_exception(e).format())
+                error_msg = (
+                    f"Adapter update failed - phase {EnergyManagement._stage}:\n{e}\n{trace}"
+                )
+                logger.error(error_msg)
+
+            # --- Prediction ---
+            EnergyManagement._stage = EnergyManagementStage.FORECAST_RETRIEVAL
+
+            # Update the predictions
+            logger.info("Starting energy management prediction update.")
+            prediction_failed = False
+            try:
+                await self.prediction.update_data(
+                    force_enable=force_enable, force_update=force_update
+                )
+            except Exception as e:
+                trace = "".join(traceback.TracebackException.from_exception(e).format())
+                error_msg = (
+                    f"Prediction update failed - phase {EnergyManagement._stage}:\n{e}\n{trace}"
+                )
+                logger.error(error_msg)
+                prediction_failed = True
+
+            if mode == EnergyManagementMode.PREDICTION:
+                EnergyManagement._stage = EnergyManagementStage.IDLE
+                if prediction_failed and prediction_requested:
+                    raise PredictionUpdateError(
+                        "At least one enabled prediction provider failed, see the EOS log. "
+                        "The other providers were updated."
+                    )
+                logger.info("Energy management run done (predictions updated)")
+                return None
+
+            # --- Optimization ---
+            EnergyManagement._stage = EnergyManagementStage.OPTIMIZATION
+            optimization_start = to_datetime()
+            logger.info("Starting energy management optimization.")
+
+            algorithm = OHMRAKEL42_ALGORITHM_NAME
+            from akkudoktoreos.optimization.planner import run_planning, warm_start_of
+            from akkudoktoreos.optimization.request import PlanningRequest
+
+            logger.info(f"{algorithm}: Starting planning task preparation.")
+            try:
+                request = (
+                    ohmrakel42_request if ohmrakel42_request is not None else PlanningRequest()
+                )
+                task = await request.resolve()
+                if binary_discharge:
+                    task = replace(
+                        task,
+                        search=replace(
+                            task.search,
+                            battery_discharge_levels=((1.0,),) * len(task.battery_ids),
+                        ),
+                    )
+                previous = EnergyManagement._ohmrakel42_warm_start
+                ttl_seconds = self.config.thermal.plan_ttl_seconds
+                changed = list(changed_devices or [])
+
+                # --- Planning (CPU-bound → MUST offload) ---
+                loop = get_running_loop()
+                outcome = await loop.run_in_executor(
+                    None, lambda: run_planning(task, previous, changed, ttl_seconds)
+                )
+                if before_publish is not None:
+                    before_publish(outcome)
+            except Exception:
+                # A failed planning is loud: the cause goes to the caller, no plan is made up.
+                logger.exception(f"{algorithm}: Energy management optimization failed.")
+                EnergyManagement._stage = EnergyManagementStage.IDLE
+                raise
+
+            # Publish a consistent set without yielding to another coroutine.
+            EnergyManagement._planning_outcome = outcome
+            EnergyManagement._ohmrakel42_solution = outcome.solution
+            EnergyManagement._optimization_solution = outcome.optimization_solution
+            EnergyManagement._plan = outcome.energy_management_plan
+            EnergyManagement._thermal_plans = list(outcome.thermal_plans)
+            # The outcome's task may be the one without heat pumps (see ``run_planning``).
+            EnergyManagement._ohmrakel42_warm_start = warm_start_of(outcome.task, outcome.plan)
+
+            logger.debug("{}: Energy management solution:\n{}", algorithm, outcome.solution)
+
+            optimization_duration = to_datetime() - optimization_start
+            logger.info(
+                "{}: Energy management optimization completed in {:.1f} seconds.",
+                algorithm,
+                optimization_duration.total_seconds(),
             )
-            # Run optimization in background thread to avoid blocking event loop
-            await loop.run_in_executor(executor, func)
+
+            logger.debug(
+                "{}: Energy management optimization solution:\n{}",
+                algorithm,
+                EnergyManagement._optimization_solution,
+            )
+            logger.debug("{}: Energy management plan:\n{}", algorithm, EnergyManagement._plan)
+
+            logger.info("{}: Energy management run done (optimization updated)", algorithm)
+            notify_optimization_completed(
+                getattr(self.config.ems, "notify_url", None),
+                {
+                    "event": "optimization_completed",
+                    "algorithm": str(algorithm),
+                    "completed_at": to_datetime().to_iso8601_string(),
+                    "duration_s": round(optimization_duration.total_seconds(), 1),
+                },
+            )
+
+            # --- Dispatch control by adapters ---
+            EnergyManagement._stage = EnergyManagementStage.CONTROL_DISPATCH
+
+            # Dispatch (sync → optionally offload)
+            try:
+                await self.adapter.update_data(force_enable)
+            except Exception as e:
+                trace = "".join(traceback.TracebackException.from_exception(e).format())
+                error_msg = (
+                    f"Adapter update failed - phase {EnergyManagement._stage}:\n{e}\n{trace}"
+                )
+                logger.error(error_msg)
+
+            # --- Idle ---
+            # Remember energy run datetime.
+            EnergyManagement._last_run_datetime = to_datetime()
+
+            # energy management run finished
+            EnergyManagement._stage = EnergyManagementStage.IDLE
+            return outcome if include_outcome else outcome.solution

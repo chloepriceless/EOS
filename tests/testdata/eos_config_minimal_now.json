@@ -6,15 +6,15 @@
         "longitude": 13.4
     },
     "optimization": {
-        "horizon_hours": 48
+        "horizon_hours": 48,
+        "tail_horizon_hours": 0,
+        "terminal_value_mode": "FIXED"
     },
     "elecprice": {
-        "provider": "ElecPriceImport",
-        "charges_kwh": 0.21
+        "provider": "ElecPriceImport"
     },
     "server": {
         "host": "0.0.0.0",
-        "eosdash_host": "0.0.0.0",
-        "eosdash_port": 8504
+        "eosdash_host": "0.0.0.0"
     }
 }
