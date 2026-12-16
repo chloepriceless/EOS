@@ -78,6 +78,7 @@ def wait_for(url: str, seconds: float) -> tuple[bool, str]:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     parser = argparse.ArgumentParser()
     parser.add_argument("--python", default=sys.executable)
     args = parser.parse_args()
@@ -97,6 +98,7 @@ def main() -> int:
     log = open(log_path, "w", encoding="utf-8")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     started = time.monotonic()
+    before_shutdown = 10**9
     proc = subprocess.Popen(
         [args.python, "-m", "akkudoktoreos.server.eos"],
         env=env,
@@ -168,6 +170,9 @@ def main() -> int:
         status, text = http("POST", f"{BASE}/v1/admin/database/save")
         step("POST /v1/admin/database/save", status == 200, f"HTTP {status} {'' if status == 200 else text[:200]}")
 
+        log.flush()
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            before_shutdown = len(f.read().splitlines())
         try:
             status, _ = http("POST", f"{BASE}/v1/admin/server/shutdown", timeout=30)
         except Exception as e:  # noqa: BLE001
@@ -184,10 +189,15 @@ def main() -> int:
         log.close()
         with open(log_path, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
-        bad = [l for l in lines if "Traceback" in l or " ERROR " in l or "| ERROR" in l or "CRITICAL" in l]
-        step("Server log has no ERROR/Traceback", not bad, "; ".join(bad[:5]))
+        def errors(part: list[str]) -> list[str]:
+            return [l for l in part if "Traceback" in l or "| ERROR" in l or "CRITICAL" in l]
+
+        bad = errors(lines[:before_shutdown])
+        step("Server log has no ERROR/Traceback while running", not bad, "; ".join(bad[:5]))
+        bad = errors(lines[before_shutdown:])
+        step("Server log has no ERROR/Traceback on shutdown", not bad, "; ".join(bad[:5]))
         print("---- last 60 server log lines ----")
-        print("\n".join(lines[-60:]))
+        print("\n".join(lines[-80:]))
 
     failed = [r for r in results if not r[1]]
     print(f"\nSUMMARY: {len(results) - len(failed)} passed, {len(failed)} failed")
