@@ -19,20 +19,25 @@ A block is only taken if the simulation shows that
 - no slot that charged before stops charging, and after the first charging slot of the block
   none stays at 0,
 - every charging slot really charges, and its net import is above what the execution acts on,
-- from the end of the block on the state of charge is nowhere lower than before,
-- outside the block no slot charges more from the grid or less from PV, export and curtailment
-  do not grow, and the net power at the grid connection stays on the same side of the band,
+- from the end of the block on the state of charge is nowhere lower than before and than in
+  the plan of the search (the tolerance does not add up over several blocks),
+- outside the block no slot charges more from the grid, imports more, or charges less from PV
+  or discharges less, export and curtailment do not grow, and the net power at the grid
+  connection stays on the same side of the band,
 - no slot exceeds the grid import limit by more than before, no penalty of the objective
-  grows, and the reserve is missed at no slot boundary by more than before,
+  grows, a due full charge is reached and held as before whatever a miss costs, and the
+  reserve is missed at no slot boundary by more than before,
 - the slots in which the plan rests at its reserve stay the same, and
 - the objective and the cost of the import both get worse by at most the band times the
   energy charged in the block.
 
-Otherwise the block is tried smaller and finally left as it is. Discharging, export, PV
+Otherwise the block is tried smaller (shorter at its end, then at its start) and finally left
+as it is. Discharging, export, PV
 charging, vehicles, appliances and heat are never changed. The step works on a grid of at most
 30 minutes (hourly slots average the prices it looks at) and with exactly one battery (the
 checks see the battery that is smoothed; with several, smoothing one could shift the load of
-the others). It runs at most ``MAX_SIMULATIONS`` simulations; beyond that the plan stays.
+the others). It runs at most ``MAX_SIMULATIONS`` simulations, the final check of the plan
+included; beyond that the plan stays.
 """
 
 from dataclasses import dataclass
@@ -43,7 +48,11 @@ from loguru import logger
 
 from akkudoktoreos.optimization.kernel.problem import Plan, PlanningProblem
 from akkudoktoreos.optimization.kernel.simulate import SimulationResult, simulate
-from akkudoktoreos.optimization.objective import Objective, ObjectiveBreakdown
+from akkudoktoreos.optimization.objective import (
+    Objective,
+    ObjectiveBreakdown,
+    held_full_charge_soc,
+)
 from akkudoktoreos.optimization.search.actions import (
     ac_charge_possible,
     held_slots,
@@ -67,6 +76,8 @@ FLOW_TOLERANCE_WH = 1.0
 PRICE_TOLERANCE_PER_WH = 1e-12
 # Rounding when penalties are compared [EUR].
 PENALTY_TOLERANCE_EUR = 1e-6
+# Rounding when a cost is compared with what the band allows [EUR].
+COST_TOLERANCE_EUR = 1e-9
 # A battery this close above its reserve counts as resting at it [percent points].
 RESERVE_REACHED_PCT = 0.05
 # Rounding when control levels are compared.
@@ -181,6 +192,19 @@ class _EvenCharging:
         self.hours = problem.slot_duration_h * slot_scale(problem)
         # Charge levels a plan may have, 0 first.
         self.levels = np.asarray((0.0,) + planned_levels(problem, problem.batteries[battery]))
+        # What reaches the battery of the energy its inverter draws for charging. With an
+        # efficiency curve this is an estimate; the simulation of a plan decides.
+        self.ac_to_dc = next(
+            (
+                max(inverter.ac_to_dc_efficiency, 1e-9)
+                for inverter in problem.inverters
+                if inverter.battery_index == battery
+            ),
+            1.0,
+        )
+        # State of charge of the plan of the search at every slot boundary [Wh]: what the
+        # blocks are measured against, so that their tolerances do not add up.
+        self.search_soc_wh: Optional[np.ndarray] = None
 
     def simulate(self, plan: Plan) -> SimulationResult:
         """Simulate a plan and count it.
@@ -273,6 +297,42 @@ class _EvenCharging:
         """Return the state of charge of the battery at every slot boundary (0 ... slots) [Wh]."""
         return boundary_soc_wh(sim, self.battery)
 
+    def soc_floor_wh(self, sim: SimulationResult) -> np.ndarray:
+        """Return per slot boundary the state of charge a new block must not fall below [Wh].
+
+        The higher one of ``sim`` and the plan of the search, less the tolerance: measured
+        against the plan before the block alone, every block would get the tolerance anew.
+        """
+        floor_wh = self.soc_wh(sim)
+        if self.search_soc_wh is not None:
+            floor_wh = np.maximum(floor_wh, self.search_soc_wh)
+        return np.asarray(floor_wh - SOC_TOLERANCE_WH)
+
+    def full_charge_miss_pct(self, sim: SimulationResult) -> float:
+        """Return by how much a simulated plan misses the due full charge of the battery [%].
+
+        The state of charge counts as in the objective: the highest one before the deadline,
+        held for the hold slots. 0 without a due full charge.
+        """
+        target = self.objective.full_charge_target(self.battery)
+        if target is None:
+            return 0.0
+        target_pct, deadline_slot = target
+        slots = self.problem.slots
+        final_pct = np.nan
+        if deadline_slot >= slots:
+            capacity_wh = self.problem.batteries[self.battery].capacity_wh
+            final_wh = float(sim.final_soc_wh[self.battery])
+            final_pct = final_wh / capacity_wh * 100.0 if capacity_wh > 0.0 else 0.0
+        reached_pct = held_full_charge_soc(
+            np.empty(0),
+            np.ascontiguousarray(sim.soc_pct[self.battery], dtype=float),
+            min(max(deadline_slot, 0) + 1, slots),
+            final_pct,
+            self.objective.full_charge_window(self.battery),
+        )
+        return max(target_pct - float(reached_pct), 0.0)
+
     def net_import_w(self, sim: SimulationResult) -> np.ndarray:
         """Return the net power at the grid connection per slot in whole watts, import positive."""
         return np.asarray(np.floor((sim.grid_import_wh - sim.grid_export_wh) / self.hours + 0.5))
@@ -280,8 +340,7 @@ class _EvenCharging:
     def level_caps(self, state: _State, window: np.ndarray) -> np.ndarray:
         """Return per slot of the window the highest level that fits below the import limit.
 
-        A level counts with what it draws at the grid connection through the inverter. With an
-        efficiency curve this is an estimate; the simulation of the plan decides.
+        A level counts with what it draws at the grid connection through the inverter.
         """
         levels = self.levels
         caps = np.full(len(window), len(levels) - 1)
@@ -290,12 +349,7 @@ class _EvenCharging:
             return caps
         sim = state.sim
         rated_w = self.problem.batteries[self.battery].max_charge_power_w
-        ac_to_dc = next(
-            inverter.ac_to_dc_efficiency
-            for inverter in self.problem.inverters
-            if inverter.battery_index == self.battery
-        )
-        drawn_w = levels * rated_w / max(ac_to_dc, 1e-9)
+        drawn_w = levels * rated_w / self.ac_to_dc
         other_wh = sim.grid_import_wh[window] - sim.battery_grid_charge_ac_wh[self.battery, window]
         room_wh = limit_w * self.hours[window] - other_wh
         for index, slot in enumerate(window):
@@ -338,8 +392,7 @@ class _EvenCharging:
         order = np.lexsort((np.arange(size), self.prices[window]))
         rank = np.empty(size, dtype=np.int64)
         rank[order] = np.arange(size)
-        old_soc = self.soc_wh(state.sim)
-        target_wh = old_soc[end + 1] - SOC_TOLERANCE_WH
+        target_wh = float(self.soc_floor_wh(state.sim)[end + 1])
         # The smallest spread that reaches the state of charge at the end of the block again
         # and whose highest level is below the old one (otherwise nothing gets more even).
         # Close to full this is not monotonic (the kernel falls back to lower levels, so more
@@ -401,8 +454,11 @@ class _EvenCharging:
             return False
         # More energy than before only by half a level at most (e.g. when a short first slot
         # cannot take the energy and one level in a full slot exceeds it).
+        # Both at the grid connection: a level is power at the battery.
         step = float(np.diff(self.levels).min())
-        half_level_wh = 0.5 * step * unit.max_charge_power_w * problem.slot_duration_h
+        half_level_wh = (
+            0.5 * step * unit.max_charge_power_w * problem.slot_duration_h / self.ac_to_dc
+        )
         more_wh = float(new_charged[window].sum() - old_charged[window].sum())
         if more_wh > half_level_wh + FLOW_TOLERANCE_WH:
             return False
@@ -423,11 +479,10 @@ class _EvenCharging:
         charged_before = old_charged > FLOW_TOLERANCE_WH
         if np.any(outside & charged_before & (new_charged <= FLOW_TOLERANCE_WH)):
             return False
-        # From the end of the block on the state of charge is nowhere lower than before (this
-        # also catches later slots that charge less).
+        # From the end of the block on the state of charge is nowhere lower than before and
+        # than in the plan of the search (this also catches later slots that charge less).
         after_block = slice(int(window[-1]) + 1, None)
-        lower_wh = self.soc_wh(before)[after_block] - self.soc_wh(after)[after_block]
-        if np.any(lower_wh > SOC_TOLERANCE_WH):
+        if np.any(self.soc_wh(after)[after_block] < self.soc_floor_wh(before)[after_block]):
             return False
         # Outside the block the plan is the same; the net power at the grid connection must
         # not change what an executor does there.
@@ -492,9 +547,15 @@ class _EvenCharging:
         )
         if not only_grid_charge:
             return False
-        # Outside the block: no less PV charging, no more export or curtailment.
+        # Outside the block: no less PV charging or discharging, no more import, export or
+        # curtailment. A state of charge that is a little lower must not stop a discharge.
         if (
-            np.any(after.grid_export_wh[outside] > before.grid_export_wh[outside] + tolerance)
+            np.any(after.grid_import_wh[outside] > before.grid_import_wh[outside] + tolerance)
+            or np.any(
+                after.battery_discharge_ac_wh[:, outside]
+                < before.battery_discharge_ac_wh[:, outside] - tolerance
+            )
+            or np.any(after.grid_export_wh[outside] > before.grid_export_wh[outside] + tolerance)
             or np.any(
                 after.export_curtailed_wh[outside] > before.export_curtailed_wh[outside] + tolerance
             )
@@ -519,6 +580,11 @@ class _EvenCharging:
         ):
             if getattr(new.value, name) > getattr(old.value, name) + PENALTY_TOLERANCE_EUR:
                 return False
+        # A due full charge is reached and held as before, whatever a miss costs.
+        capacity_wh = problem.batteries[battery].capacity_wh
+        reached_pct = SOC_TOLERANCE_WH / capacity_wh * 100.0 if capacity_wh > 0.0 else 0.0
+        if self.full_charge_miss_pct(after) > self.full_charge_miss_pct(before) + reached_pct:
+            return False
         # The reserve is missed at no slot boundary by more than before (the penalty alone is
         # a sum over the boundaries).
         if self.objective.has_reserve:
@@ -534,11 +600,11 @@ class _EvenCharging:
         # The objective and the cost of the import (a higher final state of charge offsets
         # extra cost in the objective) get worse by at most the band per charged Wh.
         allowed_eur = self.band * float(before.battery_grid_charge_ac_wh[battery, window].sum())
-        total_eur = new.value.total_eur
-        if not np.isfinite(total_eur) or total_eur > old.value.total_eur + allowed_eur:
+        extra_eur = new.value.total_eur - old.value.total_eur
+        if not np.isfinite(extra_eur) or extra_eur > allowed_eur + COST_TOLERANCE_EUR:
             return False
         extra_cost_eur = self.executed_import_cost(new) - self.executed_import_cost(old)
-        return extra_cost_eur <= allowed_eur + 1e-9
+        return extra_cost_eur <= allowed_eur + COST_TOLERANCE_EUR
 
     def run(self, plan: Plan) -> Optional[_State]:
         """Return the state with even charging in every block that passes, None if none does."""
@@ -546,11 +612,14 @@ class _EvenCharging:
         if not ac_charge_possible(problem, battery) or len(self.levels) < 2:
             return None
         best = self.state(plan.copy())
+        self.search_soc_wh = self.soc_wh(best.sim)
         changed = False
         for block in self.blocks(best):
             # The largest window first, then shorter at the end down to the charging slots,
-            # finally the charging slots alone.
+            # then shorter at the start (held slots before the charging slots that the level
+            # steps do not reach without a gap), finally the charging slots alone.
             windows = [(block.start, end) for end in range(block.end, block.last - 1, -1)]
+            windows += [(start, block.end) for start in range(block.start + 1, block.first + 1)]
             windows = windows[:MAX_WINDOWS_PER_BLOCK]
             if (block.first, block.last) not in windows:
                 windows.append((block.first, block.last))
@@ -622,6 +691,16 @@ def even_grid_charge(
             max_simulations,
         )
         return EvenCharge(None, None, work.simulations)
-    if best is None or check_plan(problem, best.plan, space, settings):
+    if best is None:
+        return EvenCharge(None, None, work.simulations)
+    # The check of the result simulates the plan once more: it counts like the others.
+    if work.simulations >= max_simulations:
+        logger.info(
+            "Even grid charging needs more than {} simulations; the plan stays as it is.",
+            max_simulations,
+        )
+        return EvenCharge(None, None, work.simulations)
+    work.simulations += 1
+    if check_plan(problem, best.plan, space, settings):
         return EvenCharge(None, None, work.simulations)
     return EvenCharge(best.plan, best.value, work.simulations)

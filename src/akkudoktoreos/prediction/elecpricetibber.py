@@ -393,7 +393,6 @@ class ElecPriceTibber(ElecPriceProvider):
         slots_per_hour = round(3600 / resolution_seconds)
 
         highest_orig_datetime = to_datetime(series_data.index.max())
-        self.highest_orig_datetime = highest_orig_datetime
         # ``total`` is the end-customer price. It is the raw series all the same, so the
         # shared fee path stays the only writer of the price the optimizer reads.
         await self.key_from_series("elecprice_marketprice_raw_wh", series_data)
@@ -430,6 +429,7 @@ class ElecPriceTibber(ElecPriceProvider):
                 start_datetime=gross_start_datetime,
                 end_datetime=highest_orig_datetime + to_duration("1 second"),
             )
+            self.highest_orig_datetime = highest_orig_datetime
             return
 
         logger.info(
@@ -459,3 +459,5 @@ class ElecPriceTibber(ElecPriceProvider):
             start_datetime=gross_start_datetime,
             end_datetime=prediction_series.index.max() + to_duration("1 second"),
         )
+        # Only now: a failed update leaves the prices held and with them their end.
+        self.highest_orig_datetime = highest_orig_datetime

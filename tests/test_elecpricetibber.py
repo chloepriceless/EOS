@@ -428,6 +428,45 @@ class TestElecPriceTibber:
         ).equal
 
     @pytest.mark.asyncio
+    async def test_tibber_keeps_the_end_of_its_source_prices_if_the_update_fails(
+        self, tibber_provider, monkeypatch
+    ):
+        """The end of the API prices only moves once the prices the optimizer reads are stored.
+
+        Otherwise a planning run that goes on with the prices held would take their
+        extrapolated end for prices of the API.
+        """
+        data = TibberGraphQLResponse.model_validate(
+            _tibber_payload(
+                [
+                    _price("2026-07-09T00:00:00+00:00", 0.30),
+                    _price("2026-07-09T00:15:00+00:00", 0.42),
+                    _price("2026-07-09T00:30:00+00:00", 0.36),
+                ],
+                include_history_range=False,
+            )
+        )
+        monkeypatch.setattr(tibber_provider, "_request_forecast", lambda **_: data)
+        monkeypatch.setattr(
+            tibber_provider, "_predict_ets", lambda history, seasonal_periods, hours: np.full(hours, 0.0009)
+        )
+        stored_history = pd.Series(
+            data=np.linspace(0.0002, 0.0004, 800),
+            index=pd.date_range("2026-07-01T00:00:00+00:00", periods=800, freq="15min"),
+        )
+        await tibber_provider.key_from_series("elecprice_marketprice_raw_wh", stored_history)
+        held = to_datetime("2026-07-08T23:45:00+00:00")
+        tibber_provider.highest_orig_datetime = held
+
+        async def failing_store(**_):
+            raise RuntimeError("store failed")
+
+        monkeypatch.setattr(tibber_provider, "_store_gross_series", failing_store)
+        with pytest.raises(RuntimeError, match="store failed"):
+            await tibber_provider._update_data(force_update=True)
+        assert compare_datetimes(tibber_provider.highest_orig_datetime, held).equal
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("consumption_amt_kwh", [0.0, 0.05])
     async def test_tibber_total_takes_consumption_fees_once_and_no_feedin_fees(
         self, tibber_provider, monkeypatch, fixed_elecfee, consumption_amt_kwh

@@ -48,6 +48,8 @@ from akkudoktoreos.optimization.request import grid as grid_module
 from akkudoktoreos.optimization.request.grid import published_slots
 from akkudoktoreos.optimization.reserve import ReserveTargets, reserve_targets
 from akkudoktoreos.optimization.search import check_plan
+from akkudoktoreos.optimization.search import checks as checks_module
+from akkudoktoreos.optimization.search import evencharge as evencharge_module
 from akkudoktoreos.optimization.search.evencharge import (
     MAX_SIMULATIONS,
     EvenCharge,
@@ -137,6 +139,19 @@ def small(
         grid=GridConnection(import_limit_w=import_limit_w),
         first_slot_fraction=fraction,
     )
+
+
+def with_battery(problem: PlanningProblem, **changes: Any) -> PlanningProblem:
+    """Return the problem with changed parameters of its battery."""
+    return replace(problem, batteries=(replace(problem.batteries[0], **changes),))
+
+
+# A battery that stores 95 % at full power and 94.92 % at half power and below: 1 kWh in two
+# quarter hours with half the power stores 0.8 Wh less than in one with full power.
+BETTER_AT_FULL_POWER: dict[str, Any] = {
+    "charging_efficiency": 0.95,
+    "charging_efficiency_curve": ((0.0, 0.9492), (0.5, 0.9492), (1.0, 0.95)),
+}
 
 
 def plan_of(
@@ -366,6 +381,33 @@ class TestSwitchedOff:
         new, _, _, out = even(problem, plan, settings, max_simulations=30)
         assert new is not None and out.simulations <= 30
 
+    @pytest.mark.parametrize(("budget", "changed"), [(24, False), (25, True)])
+    def test_the_final_check_of_the_plan_counts_as_a_simulation(
+        self, monkeypatch: pytest.MonkeyPatch, budget: int, changed: bool
+    ) -> None:
+        """The morning needs 24 simulations and one more for the check of the result."""
+        simulated = 0
+
+        def counting(module: Any) -> None:
+            original = module.simulate
+
+            def count(*args: Any, **kwargs: Any) -> SimulationResult:
+                nonlocal simulated
+                simulated += 1
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(module, "simulate", count)
+
+        counting(evencharge_module)
+        counting(checks_module)
+        problem, plan, settings = morning()
+        objective = Objective(problem, settings)
+        out = even_grid_charge(
+            problem, objective, plan, price_band_per_wh=HALF_CENT, max_simulations=budget
+        )
+        assert (out.plan is not None) == changed
+        assert out.simulations == simulated <= budget
+
 
 class TestBlocks:
     """Which slots form a block."""
@@ -432,6 +474,12 @@ class TestBlocks:
         new, _, after, _ = even(problem, plan)
         assert levels(after.plan)[:2] == [1.0, 1.0]
         assert check_plan(problem, after.plan) == []
+
+    def test_leading_held_slots_are_left_out(self) -> None:
+        """Two level steps do not fill three slots without a gap; the last two take them."""
+        problem = small([30.1, 30.2, 30.0], 100.0, 4000.0, 10_000.0, 5.0)
+        new, _, _, _ = even(problem, plan_of(problem, [0.0, 0.0, 800.0]))
+        assert new is not None and levels(new) == [0.0, 0.1, 0.1]
 
     def test_slots_after_the_published_prices_stay_outside(self) -> None:
         """Where the prices are extrapolated, nothing is smoothed."""
@@ -537,6 +585,15 @@ class TestStateOfCharge:
         problem = small([30.0, 30.0, 31.0], 0.0, 24_000.0, 10_000.0, 80.0, fraction=0.375)
         new, before, after, _ = even(problem, plan_of(problem, [7200.0, 0.0, 4800.0]))
         for boundary in (2, 3):
+            assert after.soc_wh(boundary) >= before.soc_wh(boundary) - 1.0
+
+    def test_the_losses_of_two_blocks_do_not_add_up(self) -> None:
+        """Each block alone ends 0.8 Wh lower; both together would end 1.6 Wh lower."""
+        problem = small([30.0, 30.0, 35.0, 35.0], 0.0, 4000.0, 10_000.0, 20.0)
+        problem = with_battery(problem, **BETTER_AT_FULL_POWER)
+        new, before, after, _ = even(problem, plan_of(problem, [4000.0, 0.0, 4000.0, 0.0]))
+        assert new is not None and levels(new) == [0.5, 0.5, 1.0, 0.0]
+        for boundary in range(2, 5):
             assert after.soc_wh(boundary) >= before.soc_wh(boundary) - 1.0
 
     def test_the_plan_stays_at_its_reserve(self) -> None:
@@ -700,6 +757,23 @@ class TestOutsideTheBlock:
         assert before.net_import_w(2) > 300.0
         assert after.net_import_w(2) > 300.0
 
+    def test_a_later_discharge_is_not_lost(self) -> None:
+        """0.8 Wh less at the end of the block must not stop the discharge after it.
+
+        The battery discharges from 31 % on. The search ends the block at 30.504 %, even
+        charging at 30.496 %: the house would take 1 kWh more from the grid, for little money.
+        """
+        problem = small([30.0, 30.0, 0.1], [0.0, 0.0, 1300.0], 4000.0, 10_000.0, 21.004)
+        from_31_pct = tuple(0.0 if pct <= 30 else 4000.0 for pct in range(101))
+        problem = with_battery(
+            problem, **BETTER_AT_FULL_POWER, discharge_power_limit_w_by_soc=from_31_pct
+        )
+        plan = plan_of(problem, [4000.0, 0.0, 0.0], discharging=(2,))
+        new, before, after, _ = even(problem, plan)
+        assert before.sim.battery_discharge_ac_wh[0, 2] == pytest.approx(1000.0)
+        assert after.sim.battery_discharge_ac_wh[0, 2] >= 999.0
+        assert after.sim.grid_import_wh[2] <= before.sim.grid_import_wh[2] + 1.0
+
     def test_pv_surplus_left_while_feeding_in_stays(self) -> None:
         """Whether PV surplus is left for charging while the house feeds in stays the same."""
         problem = small(
@@ -758,6 +832,45 @@ class TestCost:
         new, before, after, _ = even(problem, plan, settings)
         assert new is not None and levels(new) == [0.7, 0.7, 0.6, 0.0]
         assert after.value.full_charge_penalty_eur <= before.value.full_charge_penalty_eur + 1e-9
+
+    @pytest.mark.parametrize("miss_eur_per_pct", [0.0, 1e-9, 10.0])
+    def test_a_full_charge_is_held_as_before_whatever_it_costs_to_miss(
+        self, miss_eur_per_pct: float
+    ) -> None:
+        """Full after slot 1 and held for two slots: spread over four it is full at the end."""
+        problem = small([0.0] * 4, 0.0, 4000.0, 10_000.0, 80.0)
+        settings = ObjectiveSettings(
+            full_charge_targets=(
+                FullChargeTarget(target_soc_pct=100.0, deadline_slot=4, hold_slots=2),
+            ),
+            full_charge_miss_eur_per_pct=miss_eur_per_pct,
+        )
+        plan = plan_of(problem, [4000.0, 4000.0, 0.0, 0.0])
+        new, before, after, _ = even(problem, plan, settings)
+        assert before.soc_wh(2) == pytest.approx(10_000.0)
+        for boundary in (2, 3, 4):
+            assert after.soc_wh(boundary) >= 10_000.0 - 1.0
+
+    def test_half_a_level_more_counts_at_the_grid_connection(self) -> None:
+        """Half a level of 100 W is 50 Wh in the battery and 55.6 Wh through a 90 % inverter.
+
+        Free energy, so that the bound of the cost does not decide.
+        """
+        problem = small([0.0, 0.0], 0.0, 4000.0, 10_000.0, 20.0, fraction=0.75)
+        lossy = replace(problem.inverters[0], ac_to_dc_efficiency=0.9)
+        problem = replace(problem, inverters=(lossy,))
+        new, before, after, _ = even(problem, plan_of(problem, [0.0, 1200.0]))
+        assert new is not None and levels(new) == [0.2, 0.2]
+        more_wh = sum(after.charged_wh(slot) - before.charged_wh(slot) for slot in range(2))
+        assert more_wh == pytest.approx(50.0 / 0.9)
+
+    def test_the_objective_bound_allows_for_rounding(self) -> None:
+        """Half of 1 kWh for 0.5 ct/kWh more is within the band, not 1e-16 EUR beyond it."""
+        problem = small([30.0, 30.5], 100.0, 4000.0, 10_000.0, 20.0)
+        new, before, after, _ = even(problem, plan_of(problem, [4000.0, 0.0]))
+        assert new is not None and levels(new) == [0.5, 0.5]
+        allowed_eur = 0.005 * before.charged_wh(0) / 1000.0
+        assert after.value.total_eur == pytest.approx(before.value.total_eur + allowed_eur)
 
     def test_a_short_first_slot_does_not_charge_much_more(self) -> None:
         """Free energy: the objective does not see what a full level in a full slot adds."""
