@@ -31,8 +31,7 @@ A block is only taken if the simulation shows that
 - the objective and the cost of the import both get worse by at most the band times the
   energy charged in the block.
 
-Otherwise the block is tried smaller (shorter at its end, then at its start) and finally left
-as it is. Discharging, export, PV
+Otherwise the block is tried smaller (see ``windows``) and finally left as it is. Discharging, export, PV
 charging, vehicles, appliances and heat are never changed. The step works on a grid of at most
 30 minutes (hourly slots average the prices it looks at) and with exactly one battery (the
 checks see the battery that is smoothed; with several, smoothing one could shift the load of
@@ -80,6 +79,8 @@ PENALTY_TOLERANCE_EUR = 1e-6
 COST_TOLERANCE_EUR = 1e-9
 # A battery this close above its reserve counts as resting at it [percent points].
 RESERVE_REACHED_PCT = 0.05
+# Rounding when the miss of a due full charge is compared [percent points].
+FULL_CHARGE_PCT = 1e-9
 # Rounding when control levels are compared.
 LEVEL_TOLERANCE = 1e-9
 
@@ -205,6 +206,10 @@ class _EvenCharging:
         # State of charge of the plan of the search at every slot boundary [Wh]: what the
         # blocks are measured against, so that their tolerances do not add up.
         self.search_soc_wh: Optional[np.ndarray] = None
+        # Simulation of the plan of the search and the slots of the blocks spread so far: the
+        # flows of all other slots are measured against it for the same reason.
+        self.search_sim: Optional[SimulationResult] = None
+        self.spread_slots = np.zeros(problem.slots, dtype=bool)
 
     def simulate(self, plan: Plan) -> SimulationResult:
         """Simulate a plan and count it.
@@ -357,14 +362,48 @@ class _EvenCharging:
             caps[index] = fitting[-1] if fitting.size else 0
         return caps
 
-    def window_too_long(self, plan: Plan, start: int, end: int) -> bool:
-        """Return whether the slots ``start ... end`` are more than the level steps charged there.
+    def fillable_slots(self, plan: Plan, start: int, end: int) -> int:
+        """Return how many slots the energy charged in ``start ... end`` fills at the lowest level.
 
-        One step more is allowed for: the spread may charge up to half a level more.
+        One slot more is allowed for: the spread may charge up to half a level more.
         """
         charged = plan.battery_grid_charge[self.battery, start : end + 1]
-        steps = int(np.searchsorted(self.levels, charged - LEVEL_TOLERANCE).sum())
-        return end - start + 1 > steps + 1
+        lowest = float(self.levels[1]) * self.problem.slot_duration_h
+        return int(float(np.sum(charged * self.hours[start : end + 1])) / lowest + 1e-9) + 1
+
+    def windows(self, plan: Plan, block: _Block) -> list[tuple[int, int]]:
+        """Return the windows to try for a block, the most promising first.
+
+        A spread leaves no slot at 0 after its first charging slot, so a window with more
+        slots than the charged energy fills works only where the slots left over are the first
+        ones. The order is therefore:
+
+        - the largest window, then shorter at its end down to the charging slots, then shorter
+          at its start, each only if the energy fills it;
+        - windows the energy fills that start at the first or end at the last charging slot
+          (a charging slot in the middle of a long run of nearly equal prices);
+        - the windows of the first group that the energy does not fill;
+        - the charging slots alone, which are always tried.
+
+        All but the last are limited to ``MAX_WINDOWS_PER_BLOCK`` together.
+        """
+        grown = [(block.start, end) for end in range(block.end, block.last - 1, -1)]
+        grown += [(start, block.end) for start in range(block.start + 1, block.first + 1)]
+        filled = [w for w in grown if w[1] - w[0] + 1 <= self.fillable_slots(plan, *w)]
+        around: list[tuple[int, int]] = []
+        core = block.last - block.first + 1
+        fillable = self.fillable_slots(plan, block.first, block.last)
+        for size in range(min(fillable, block.end - block.start + 1), core, -1):
+            for window in (
+                (block.first, block.first + size - 1),
+                (block.last - size + 1, block.last),
+            ):
+                if block.start <= window[0] and window[1] <= block.end:
+                    around.append(window)
+        ordered = list(dict.fromkeys(filled + around + grown))[:MAX_WINDOWS_PER_BLOCK]
+        if (block.first, block.last) not in ordered:
+            ordered.append((block.first, block.last))
+        return ordered
 
     def spread_plan(
         self, state: _State, window: np.ndarray, caps: np.ndarray, rank: np.ndarray, steps: int
@@ -580,6 +619,29 @@ class _EvenCharging:
             )
         ):
             return False
+        # The same against the plan of the search, in the slots no block has spread: there the
+        # allowance of one block must not add up with those of the blocks before it.
+        search = self.search_sim
+        untouched = outside & ~self.spread_slots
+        if search is not None and (
+            np.any(after.grid_import_wh[untouched] > search.grid_import_wh[untouched] + tolerance)
+            or np.any(
+                after.battery_discharge_ac_wh[:, untouched]
+                < search.battery_discharge_ac_wh[:, untouched] - tolerance
+            )
+            or np.any(
+                after.grid_export_wh[untouched] > search.grid_export_wh[untouched] + tolerance
+            )
+            or np.any(
+                after.export_curtailed_wh[untouched]
+                > search.export_curtailed_wh[untouched] + tolerance
+            )
+            or np.any(
+                after.battery_pv_charge_wh[:, untouched]
+                < search.battery_pv_charge_wh[:, untouched] - tolerance
+            )
+        ):
+            return False
         if np.any(after.import_excess_wh > before.import_excess_wh + 1e-6):
             return False
         # No penalty grows. The cost of the import and the value of stored energy may move
@@ -595,10 +657,10 @@ class _EvenCharging:
         ):
             if getattr(new.value, name) > getattr(old.value, name) + PENALTY_TOLERANCE_EUR:
                 return False
-        # A due full charge is reached and held as before, whatever a miss costs.
-        capacity_wh = problem.batteries[battery].capacity_wh
-        reached_pct = SOC_TOLERANCE_WH / capacity_wh * 100.0 if capacity_wh > 0.0 else 0.0
-        if self.full_charge_miss_pct(after) > self.full_charge_miss_pct(before) + reached_pct:
+        # A due full charge is reached and held as before, whatever a miss costs. Without the
+        # allowance of the state of charge: a full charge counts as done at its target, not
+        # 1 Wh below it.
+        if self.full_charge_miss_pct(after) > self.full_charge_miss_pct(before) + FULL_CHARGE_PCT:
             return False
         # The reserve is missed at no slot boundary by more than before (the penalty alone is
         # a sum over the boundaries).
@@ -628,24 +690,15 @@ class _EvenCharging:
             return None
         best = self.state(plan.copy())
         self.search_soc_wh = self.soc_wh(best.sim)
+        self.search_sim = best.sim
         changed = False
         for block in self.blocks(best):
-            # The largest window first, then shorter at the end down to the charging slots,
-            # then shorter at the start (held slots before the charging slots that the level
-            # steps do not reach without a gap), finally the charging slots alone.
-            windows = [(block.start, end) for end in range(block.end, block.last - 1, -1)]
-            windows += [(start, block.end) for start in range(block.start + 1, block.first + 1)]
-            # A window with more slots than level steps to spread leaves slots at 0; without
-            # a gap that works only where those are the first ones. Such windows come last.
-            windows.sort(key=lambda window: self.window_too_long(best.plan, *window))
-            windows = windows[:MAX_WINDOWS_PER_BLOCK]
-            if (block.first, block.last) not in windows:
-                windows.append((block.first, block.last))
-            for start, end in windows:
+            for start, end in self.windows(best.plan, block):
                 new = self.try_window(best, start, end)
                 if new is not None:
                     best = new
                     changed = True
+                    self.spread_slots[start : end + 1] = True
                     break
         return best if changed else None
 

@@ -493,6 +493,26 @@ class TestBlocks:
         assert new is not None and levels(new) == [0.1] * 10 + [0.0] * 14
         assert after.soc_wh(24) == pytest.approx(before.soc_wh(24), abs=1.0)
 
+    def test_a_charging_slot_inside_a_long_run_is_spread_from_there(self) -> None:
+        """One full quarter hour in the middle of 48 nearly equal ones: ten slots from it on."""
+        prices = [30.0] * 48
+        prices[15] = 29.9
+        problem = small(prices, 0.0, 4000.0, 20_000.0, 20.0)
+        charge_w = [0.0] * 48
+        charge_w[15] = 4000.0
+        new, before, after, _ = even(problem, plan_of(problem, charge_w))
+        assert new is not None
+        assert levels(new) == [0.0] * 15 + [0.1] * 10 + [0.0] * 23
+        assert after.soc_wh(48) == pytest.approx(before.soc_wh(48), abs=1.0)
+
+    def test_the_slots_a_window_fills_count_by_energy(self) -> None:
+        """Levels from 10 % in steps of 2.5 %: full power still fills ten slots, not 37."""
+        fine = (0.0,) + tuple(0.1 + step * 0.025 for step in range(37))
+        problem = small([30.0] * 24, 0.0, 4000.0, 20_000.0, 20.0, charge_rates=fine)
+        new, _, _, _ = even(problem, plan_of(problem, [4000.0] + [0.0] * 23))
+        assert new is not None
+        assert levels(new) == pytest.approx([0.1] * 10 + [0.0] * 14)
+
     def test_a_slot_without_room_between_charging_slots_costs_no_simulations(self) -> None:
         """Below the import limit the middle slot of the second block can take no level.
 
@@ -628,6 +648,26 @@ class TestStateOfCharge:
         assert new is not None and levels(new) == [0.5, 0.5, 1.0, 0.0]
         for boundary in range(2, 5):
             assert after.soc_wh(boundary) >= before.soc_wh(boundary) - 1.0
+
+    def test_the_flows_after_two_blocks_do_not_drift(self) -> None:
+        """Each block stores 0.8 Wh more and leaves 0.8 Wh less room for the PV after them."""
+        better_at_half_power = {
+            "charging_efficiency": 0.95,
+            "charging_efficiency_curve": ((0.0, 0.9508), (0.5, 0.9508), (1.0, 0.95)),
+        }
+        problem = small(
+            [30.0, 30.0, 35.0, 35.0, 40.0],
+            0.0,
+            4000.0,
+            4000.0,
+            40.0,
+            pv_wh=[0.0, 0.0, 0.0, 0.0, 800.0],
+        )
+        problem = with_battery(problem, **better_at_half_power)
+        new, before, after, _ = even(problem, plan_of(problem, [4000.0, 0.0, 4000.0, 0.0, 0.0]))
+        assert before.sim.battery_pv_charge_wh[0, 4] > 100.0
+        assert after.sim.battery_pv_charge_wh[0, 4] >= before.sim.battery_pv_charge_wh[0, 4] - 1.0
+        assert after.sim.grid_export_wh[4] <= before.sim.grid_export_wh[4] + 1.0
 
     def test_the_plan_stays_at_its_reserve(self) -> None:
         """Where the plan arrives exactly at the reserve, it does not arrive above it.
@@ -920,6 +960,23 @@ class TestCost:
         assert before.soc_wh(2) == pytest.approx(10_000.0)
         for boundary in (2, 3, 4):
             assert after.soc_wh(boundary) >= 10_000.0 - 1.0
+
+    def test_a_full_charge_that_is_reached_stays_reached(self) -> None:
+        """Full after one quarter hour at full power; spread over two it would miss 0.8 Wh.
+
+        The detection of a full charge has no allowance of 1 Wh.
+        """
+        problem = small([30.0, 30.0], 0.0, 4000.0, 10_000.0, 90.5)
+        problem = with_battery(problem, **BETTER_AT_FULL_POWER)
+        settings = ObjectiveSettings(
+            full_charge_targets=(
+                FullChargeTarget(target_soc_pct=100.0, deadline_slot=2, hold_slots=0),
+            ),
+            full_charge_miss_eur_per_pct=0.0,
+        )
+        new, before, after, _ = even(problem, plan_of(problem, [4000.0, 0.0]), settings)
+        assert before.soc_wh(2) == pytest.approx(10_000.0, abs=1e-6)
+        assert after.soc_wh(2) == pytest.approx(10_000.0, abs=1e-6)
 
     def test_half_a_level_more_counts_at_the_grid_connection(self) -> None:
         """Half a level of 100 W is 50 Wh in the battery and 55.6 Wh through a 90 % inverter.
