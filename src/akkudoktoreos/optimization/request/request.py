@@ -158,8 +158,16 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
             even_grid_charge_price_band_per_wh > 0.0
             and self.forecasts.electricity_price_per_wh is None
         ):
-            # Only even grid charging asks where the published prices end.
-            forecasts = replace(forecasts, published_price_slots=self._published_price_slots(grid))
+            # Only even grid charging asks where the published prices end. After a failed
+            # update the plan uses the prices held, whose end the provider may no longer
+            # describe: no slot counts as published then.
+            update_failed = any(
+                warning.code == "prediction_update_failed" for warning in forecast_warnings
+            )
+            forecasts = replace(
+                forecasts,
+                published_price_slots=0 if update_failed else self._published_price_slots(grid),
+            )
         devices = await DeviceResolver(
             grid,
             dict(self.soc),

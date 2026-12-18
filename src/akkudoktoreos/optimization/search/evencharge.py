@@ -357,6 +357,15 @@ class _EvenCharging:
             caps[index] = fitting[-1] if fitting.size else 0
         return caps
 
+    def window_too_long(self, plan: Plan, start: int, end: int) -> bool:
+        """Return whether the slots ``start ... end`` are more than the level steps charged there.
+
+        One step more is allowed for: the spread may charge up to half a level more.
+        """
+        charged = plan.battery_grid_charge[self.battery, start : end + 1]
+        steps = int(np.searchsorted(self.levels, charged - LEVEL_TOLERANCE).sum())
+        return end - start + 1 > steps + 1
+
     def spread_plan(
         self, state: _State, window: np.ndarray, caps: np.ndarray, rank: np.ndarray, steps: int
     ) -> Plan:
@@ -388,6 +397,10 @@ class _EvenCharging:
         if size < 2 or old_max <= 0.0 or old_max - float(old_levels.min()) <= LEVEL_TOLERANCE:
             return None
         caps = self.level_caps(state, window)
+        # From the first slot that charged on every slot has to charge: where the import limit
+        # leaves no level for one of them, no spread of this window is without a gap.
+        if np.any(caps[int(np.flatnonzero(old_levels > 0.0)[0]) :] == 0):
+            return None
         # The cheapest slots take the higher level first.
         order = np.lexsort((np.arange(size), self.prices[window]))
         rank = np.empty(size, dtype=np.int64)
@@ -464,7 +477,6 @@ class _EvenCharging:
             return False
         # Inside the block every charging slot really charges and can be executed: below the
         # minimum net import an executor that follows the grid connection does not charge.
-        old_net_w = self.net_import_w(before)
         new_net_w = self.net_import_w(after)
         charges = new_level[window] > 0.0
         executed = (new_charged[window] > FLOW_TOLERANCE_WH) & (
@@ -486,19 +498,22 @@ class _EvenCharging:
             return False
         # Outside the block the plan is the same; the net power at the grid connection must
         # not change what an executor does there.
-        if np.any(self.grid_rules(new_net_w)[outside] != self.grid_rules(old_net_w)[outside]):
+        if np.any(self.grid_rules(after)[outside] != self.grid_rules(before)[outside]):
             return False
         return True
 
-    def grid_rules(self, net_w: np.ndarray) -> np.ndarray:
+    def grid_rules(self, sim: SimulationResult) -> np.ndarray:
         """Return per slot what an executor that follows the grid connection does.
 
         Columns: import above the band (charging or holding), import at all, feed-in below the
         band, the battery feeds in as well, and PV surplus is left for charging while feeding
-        in. The band is the minimum net import of the step.
+        in. The band is the minimum net import of the step. The PV surplus is what the load of
+        the site leaves, appliances, vehicles and heat included, without grid charging.
         """
         dead_band_w = self.min_grid_import_w
-        surplus_w = np.maximum((self.problem.pv_wh - self.problem.load_wh) / self.hours, 0.0)
+        net_w = self.net_import_w(sim)
+        site_load_wh = sim.load_wh - sim.battery_grid_charge_ac_wh.sum(axis=0)
+        surplus_w = np.maximum((self.problem.pv_wh - site_load_wh) / self.hours, 0.0)
         importing = net_w > dead_band_w
         exporting = net_w < -dead_band_w
         battery_exports = exporting & (-net_w - surplus_w > 0.0)
@@ -620,6 +635,9 @@ class _EvenCharging:
             # steps do not reach without a gap), finally the charging slots alone.
             windows = [(block.start, end) for end in range(block.end, block.last - 1, -1)]
             windows += [(start, block.end) for start in range(block.start + 1, block.first + 1)]
+            # A window with more slots than level steps to spread leaves slots at 0; without
+            # a gap that works only where those are the first ones. Such windows come last.
+            windows.sort(key=lambda window: self.window_too_long(best.plan, *window))
             windows = windows[:MAX_WINDOWS_PER_BLOCK]
             if (block.first, block.last) not in windows:
                 windows.append((block.first, block.last))

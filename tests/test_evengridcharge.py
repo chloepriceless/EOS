@@ -31,6 +31,7 @@ from test_requestfixtures import (  # noqa: F401  (registers the fixture)
 from akkudoktoreos.config.config import ConfigEOS
 from akkudoktoreos.core.ems import EnergyManagement
 from akkudoktoreos.core.emsettings import EnergyManagementMode
+from akkudoktoreos.devices.models.appliance import ApplianceParams
 from akkudoktoreos.devices.models.inverter import InverterParams
 from akkudoktoreos.devices.models.storage import StorageParams
 from akkudoktoreos.optimization import planner as planner_module
@@ -481,6 +482,38 @@ class TestBlocks:
         new, _, _, _ = even(problem, plan_of(problem, [0.0, 0.0, 800.0]))
         assert new is not None and levels(new) == [0.0, 0.1, 0.1]
 
+    def test_a_long_run_of_equal_prices_takes_the_slots_the_energy_fills(self) -> None:
+        """One quarter hour at full power in 24 equal ones: ten slots take a tenth each.
+
+        A window with more slots than level steps cannot be filled without a gap, so it is
+        not tried and does not use up the windows of the block.
+        """
+        problem = small([30.0] * 24, 0.0, 4000.0, 20_000.0, 20.0)
+        new, before, after, out = even(problem, plan_of(problem, [4000.0] + [0.0] * 23))
+        assert new is not None and levels(new) == [0.1] * 10 + [0.0] * 14
+        assert after.soc_wh(24) == pytest.approx(before.soc_wh(24), abs=1.0)
+
+    def test_a_slot_without_room_between_charging_slots_costs_no_simulations(self) -> None:
+        """Below the import limit the middle slot of the second block can take no level.
+
+        Such a block cannot charge without a gap: it is left before any simulation, and the
+        spread of the first block stays.
+        """
+        steps_of_10_w = tuple(step / 400.0 for step in range(401))
+        problem = small(
+            [30.0, 30.0, 50.0, 30.0, 30.0, 30.0],
+            [0.0, 0.0, 0.0, 0.0, 1000.0, 0.0],
+            4000.0,
+            20_000.0,
+            20.0,
+            import_limit_w=4000.0,
+            charge_rates=steps_of_10_w,
+        )
+        plan = plan_of(problem, [2000.0, 0.0, 0.0, 4000.0, 0.0, 4000.0])
+        new, _, _, out = even(problem, plan)
+        assert new is not None and levels(new) == [0.25, 0.25, 0.0, 1.0, 0.0, 1.0]
+        assert out.simulations < 300
+
     def test_slots_after_the_published_prices_stay_outside(self) -> None:
         """Where the prices are extrapolated, nothing is smoothed."""
         problem = small([30.0] * 4, 0.0, 4000.0, 10_000.0, 20.0)
@@ -793,6 +826,43 @@ class TestOutsideTheBlock:
             return 1600.0 + run.net_import_w(3) > 300.0
 
         assert surplus_left(after) == surplus_left(before)
+
+    def test_pv_surplus_counts_after_the_load_of_the_appliances(self) -> None:
+        """A running appliance takes 400 W of the 2 kW of PV: 1600 W are surplus, as above."""
+        problem = replace(
+            small(
+                [30.0, 30.0, 30.0, 40.0],
+                0.0,
+                4000.0,
+                10_000.0,
+                96.25,
+                fraction=0.99,
+                pv_wh=[0.0, 0.0, 0.0, 500.0],
+            ),
+            appliances=(
+                ApplianceParams(run_energy_wh=(100.0,), pinned_load_wh=(0.0, 0.0, 0.0, 100.0)),
+            ),
+            appliance_cycles=(0,),
+        )
+        plain = small(
+            [30.0, 30.0, 30.0, 40.0],
+            0.0,
+            4000.0,
+            10_000.0,
+            96.25,
+            fraction=0.99,
+            pv_wh=[0.0, 0.0, 0.0, 400.0],
+        )
+        for dead_band_w in (100.0, 200.0, 300.0):
+            with_appliance, _, _, _ = even(
+                problem, plan_of(problem, [0.0, 1200.0, 0.0, 0.0]), min_grid_import_w=dead_band_w
+            )
+            without, _, _, _ = even(
+                plain, plan_of(plain, [0.0, 1200.0, 0.0, 0.0]), min_grid_import_w=dead_band_w
+            )
+            assert (with_appliance is None) == (without is None)
+            if without is not None and with_appliance is not None:
+                assert levels(with_appliance) == levels(without)
 
 
 class TestCost:
@@ -1244,6 +1314,20 @@ class TestPublishedPrices:
         assert "end of the published import prices cannot be read" in caplog.text
         outcome = run_planning(task)
         assert np.array_equal(outcome.plan.battery_grid_charge, plain.plan.battery_grid_charge)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_update_of_the_predictions_counts_no_slot_as_published(
+        self, config_eos: ConfigEOS, fake_measurement: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The plan then uses the prices held, whose end the provider may no longer describe."""
+        forecasts = {**night_forecasts(4), "electricity_price_per_wh": None}
+        self.predictions(monkeypatch, to_datetime("2026-11-21T23:45:00+01:00"))
+        task = await night_task(config_eos, BAND_EUR_PER_KWH, forecasts=forecasts)
+        assert task.forecasts.published_price_slots is not None
+        assert task.forecasts.published_price_slots > 0
+        PlanningRequest.prediction.update_data.side_effect = RuntimeError("provider down")
+        task = await night_task(config_eos, BAND_EUR_PER_KWH, forecasts=forecasts)
+        assert task.forecasts.published_price_slots == 0
 
     @pytest.mark.asyncio
     async def test_only_the_published_night_is_spread(
