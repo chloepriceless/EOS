@@ -193,15 +193,13 @@ class _EvenCharging:
         self.hours = problem.slot_duration_h * slot_scale(problem)
         # Charge levels a plan may have, 0 first.
         self.levels = np.asarray((0.0,) + planned_levels(problem, problem.batteries[battery]))
+        self.inverter = next(
+            (inverter for inverter in problem.inverters if inverter.battery_index == battery), None
+        )
         # What reaches the battery of the energy its inverter draws for charging. With an
         # efficiency curve this is an estimate; the simulation of a plan decides.
-        self.ac_to_dc = next(
-            (
-                max(inverter.ac_to_dc_efficiency, 1e-9)
-                for inverter in problem.inverters
-                if inverter.battery_index == battery
-            ),
-            1.0,
+        self.ac_to_dc = (
+            1.0 if self.inverter is None else max(self.inverter.ac_to_dc_efficiency, 1e-9)
         )
         # State of charge of the plan of the search at every slot boundary [Wh]: what the
         # blocks are measured against, so that their tolerances do not add up.
@@ -256,12 +254,17 @@ class _EvenCharging:
             & (state.sim.battery_pv_charge_wh[battery] <= 1e-6)
         )
 
-    def blocks(self, state: _State) -> list[_Block]:
-        """Return the grid charging blocks of the plan, in slot order."""
+    def cores(self, state: _State) -> list[tuple[int, int, list[tuple[int, int]]]]:
+        """Return the runs of eligible slots with the charging slots joined inside them.
+
+        Returns:
+            Per run its first and last slot and its cores, in slot order: charging slots
+            joined while their prices stay within the band, each as first and last slot.
+        """
         eligible = self.eligible(state)
         level = state.plan.battery_grid_charge[self.battery]
         slots = self.problem.slots
-        found: list[_Block] = []
+        found: list[tuple[int, int, list[tuple[int, int]]]] = []
         slot = 0
         while slot < slots:
             if not eligible[slot]:
@@ -271,32 +274,31 @@ class _EvenCharging:
             while slot < slots and eligible[slot]:
                 slot += 1
             run_end = slot - 1
-            # Join charging slots to blocks while their prices stay within the band.
-            cores: list[list[int]] = []
+            cores: list[tuple[int, int]] = []
             for charging in range(run_start, run_end + 1):
                 if level[charging] <= 0.0:
                     continue
                 if cores and self.price_range(cores[-1][0], charging) <= self.band:
-                    cores[-1][1] = charging
+                    cores[-1] = (cores[-1][0], charging)
                 else:
-                    cores.append([charging, charging])
-            # A block may grow up to the block before it and to the charging slots after it.
-            left_limit = run_start
-            for index, (first, last) in enumerate(cores):
-                right_limit = cores[index + 1][0] - 1 if index + 1 < len(cores) else run_end
-                start, end = first, last
-                grown = True
-                while grown:
-                    grown = False
-                    if start > left_limit and self.price_range(start - 1, end) <= self.band:
-                        start -= 1
-                        grown = True
-                    if end < right_limit and self.price_range(start, end + 1) <= self.band:
-                        end += 1
-                        grown = True
-                found.append(_Block(first, last, start, end))
-                left_limit = end + 1
+                    cores.append((charging, charging))
+            if cores:
+                found.append((run_start, run_end, cores))
         return found
+
+    def grown(self, first: int, last: int, left_limit: int, right_limit: int) -> _Block:
+        """Return the block of a core, grown within its limits while the prices stay in the band."""
+        start, end = first, last
+        growing = True
+        while growing:
+            growing = False
+            if start > left_limit and self.price_range(start - 1, end) <= self.band:
+                start -= 1
+                growing = True
+            if end < right_limit and self.price_range(start, end + 1) <= self.band:
+                end += 1
+                growing = True
+        return _Block(first, last, start, end)
 
     def soc_wh(self, sim: SimulationResult) -> np.ndarray:
         """Return the state of charge of the battery at every slot boundary (0 ... slots) [Wh]."""
@@ -354,24 +356,35 @@ class _EvenCharging:
             return caps
         sim = state.sim
         rated_w = self.problem.batteries[self.battery].max_charge_power_w
-        drawn_w = levels * rated_w / self.ac_to_dc
         other_wh = sim.grid_import_wh[window] - sim.battery_grid_charge_ac_wh[self.battery, window]
         room_wh = limit_w * self.hours[window] - other_wh
         for index, slot in enumerate(window):
-            fitting = np.flatnonzero(drawn_w * self.hours[slot] <= room_wh[index] + 1e-6)
+            # What the room at the grid connection charges, converted as the simulation does:
+            # with an efficiency curve at the load the room is of the inverter.
+            ac_to_dc = self.ac_to_dc
+            if self.inverter is not None and self.inverter.ac_to_dc_efficiency_curve:
+                points, efficiencies = zip(*self.inverter.ac_to_dc_efficiency_curve)
+                rated_wh = self.inverter.max_power_w * self.hours[slot]
+                load = room_wh[index] / rated_wh if rated_wh > 0.0 else 1.0
+                ac_to_dc = max(float(np.interp(load, points, efficiencies)), 1e-9)
+            charged_wh = levels * rated_w * self.hours[slot]
+            fitting = np.flatnonzero(charged_wh <= room_wh[index] * ac_to_dc + 1e-6)
             caps[index] = fitting[-1] if fitting.size else 0
         return caps
 
-    def fillable_slots(self, plan: Plan, start: int, end: int) -> int:
+    def fillable_slots(self, state: _State, start: int, end: int) -> int:
         """Return how many slots the energy charged in ``start ... end`` fills at the lowest level.
 
-        One slot more is allowed for: the spread may charge up to half a level more.
+        The energy is the one the simulation charges (an inverter or a nearly full battery may
+        take less than the level asks for). One slot more is allowed for: the spread may
+        charge up to half a level more.
         """
-        charged = plan.battery_grid_charge[self.battery, start : end + 1]
-        lowest = float(self.levels[1]) * self.problem.slot_duration_h
-        return int(float(np.sum(charged * self.hours[start : end + 1])) / lowest + 1e-9) + 1
+        charged_wh = float(state.sim.battery_grid_charge_ac_wh[self.battery, start : end + 1].sum())
+        rated_w = self.problem.batteries[self.battery].max_charge_power_w
+        lowest_wh = float(self.levels[1]) * rated_w * self.problem.slot_duration_h
+        return int(charged_wh * self.ac_to_dc / lowest_wh + 1e-9) + 1 if lowest_wh > 0.0 else 1
 
-    def windows(self, plan: Plan, block: _Block) -> list[tuple[int, int]]:
+    def windows(self, state: _State, block: _Block) -> list[tuple[int, int]]:
         """Return the windows to try for a block, the most promising first.
 
         A spread leaves no slot at 0 after its first charging slot, so a window with more
@@ -389,10 +402,10 @@ class _EvenCharging:
         """
         grown = [(block.start, end) for end in range(block.end, block.last - 1, -1)]
         grown += [(start, block.end) for start in range(block.start + 1, block.first + 1)]
-        filled = [w for w in grown if w[1] - w[0] + 1 <= self.fillable_slots(plan, *w)]
+        filled = [w for w in grown if w[1] - w[0] + 1 <= self.fillable_slots(state, *w)]
         around: list[tuple[int, int]] = []
         core = block.last - block.first + 1
-        fillable = self.fillable_slots(plan, block.first, block.last)
+        fillable = self.fillable_slots(state, block.first, block.last)
         for size in range(min(fillable, block.end - block.start + 1), core, -1):
             for window in (
                 (block.first, block.first + size - 1),
@@ -435,6 +448,9 @@ class _EvenCharging:
         old_max = float(old_levels.max())
         if size < 2 or old_max <= 0.0 or old_max - float(old_levels.min()) <= LEVEL_TOLERANCE:
             return None
+        # A block spread before may have changed where the battery charges from PV.
+        if not np.all(self.eligible(state)[window]):
+            return None
         caps = self.level_caps(state, window)
         # From the first slot that charged on every slot has to charge: where the import limit
         # leaves no level for one of them, no spread of this window is without a gap.
@@ -452,8 +468,15 @@ class _EvenCharging:
         old_top = int(np.flatnonzero(levels <= old_max + LEVEL_TOLERANCE)[-1])
         plan: Optional[Plan] = None
         sim: Optional[SimulationResult] = None
+        tried: Optional[np.ndarray] = None
         for steps in range(size * max(old_top - 1, 0) + 1):
             candidate = self.spread_plan(state, window, caps, rank, steps)
+            # Where the import limit or the lowest level holds a slot, a step more changes
+            # nothing: the same plan is not simulated again.
+            spread = candidate.battery_grid_charge[battery, window]
+            if tried is not None and np.array_equal(spread, tried):
+                continue
+            tried = spread.copy()
             simulated = self.simulate(candidate)
             if self.soc_wh(simulated)[end + 1] >= target_wh:
                 plan, sim = candidate, simulated
@@ -692,14 +715,22 @@ class _EvenCharging:
         self.search_soc_wh = self.soc_wh(best.sim)
         self.search_sim = best.sim
         changed = False
-        for block in self.blocks(best):
-            for start, end in self.windows(best.plan, block):
-                new = self.try_window(best, start, end)
-                if new is not None:
-                    best = new
-                    changed = True
-                    self.spread_slots[start : end + 1] = True
-                    break
+        for run_start, run_end, cores in self.cores(best):
+            # A block may grow up to the slots the block before it uses and to the charging
+            # slots after it. A block that stays as it is uses its charging slots only.
+            left_limit = run_start
+            for index, (first, last) in enumerate(cores):
+                right_limit = cores[index + 1][0] - 1 if index + 1 < len(cores) else run_end
+                block = self.grown(first, last, left_limit, right_limit)
+                left_limit = last + 1
+                for start, end in self.windows(best, block):
+                    new = self.try_window(best, start, end)
+                    if new is not None:
+                        best = new
+                        changed = True
+                        self.spread_slots[start : end + 1] = True
+                        left_limit = end + 1
+                        break
         return best if changed else None
 
 

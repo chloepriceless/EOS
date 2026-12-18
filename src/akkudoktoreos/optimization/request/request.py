@@ -37,6 +37,7 @@ from akkudoktoreos.optimization.request.grid import (
     published_slots,
     read_series,
     slice_forecasts,
+    source_coverage_end,
 )
 from akkudoktoreos.optimization.request.task import PlanningTask
 from akkudoktoreos.optimization.request.thermal import (
@@ -65,6 +66,8 @@ EFFORT_MAX_PASSES = {SearchEffort.LOW: 4, SearchEffort.NORMAL: 8, SearchEffort.H
 
 # Prediction key of the import price.
 IMPORT_PRICE_KEY = "elecprice_marketprice_wh"
+# Prediction key of the import price before fees, as the price providers store it.
+RAW_IMPORT_PRICE_KEY = "elecprice_marketprice_raw_wh"
 
 
 class RuntimeForecasts(PydanticBaseModel):
@@ -166,7 +169,9 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
             )
             forecasts = replace(
                 forecasts,
-                published_price_slots=0 if update_failed else self._published_price_slots(grid),
+                published_price_slots=(
+                    0 if update_failed else await self._published_price_slots(grid)
+                ),
             )
         devices = await DeviceResolver(
             grid,
@@ -251,11 +256,12 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
         tariffs = await series(supplied.feed_in_tariff_per_wh, "feed_in_tariff_wh")
         return slice_forecasts(grid, pv, load, prices, tariffs), warnings
 
-    def _published_price_slots(self, grid: TimeGrid) -> Optional[int]:
+    async def _published_price_slots(self, grid: TimeGrid) -> Optional[int]:
         """Return the number of slots whose import price the provider has from its source.
 
         Providers that extend their series with prices of their own keep the start of the last
-        interval of their source in ``highest_orig_datetime``.
+        interval of their source in ``highest_orig_datetime``. An interval the source left out
+        before that ends the published slots (``source_coverage_end``): the provider fills it.
 
         Returns:
             The number of slots from slot 0 on. 0 while such a provider does not know the end
@@ -269,8 +275,26 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
                     continue
                 if not hasattr(provider, "highest_orig_datetime"):
                     return None
-                last = provider.highest_orig_datetime
-                return 0 if last is None else published_slots(grid, to_datetime(last))
+                if provider.highest_orig_datetime is None:
+                    return 0
+                last = to_datetime(provider.highest_orig_datetime)
+                read_source = getattr(provider, "key_to_raw_series", None)
+                if read_source is not None:
+                    # The raw series also holds the prices the provider extrapolated after
+                    # ``last``; up to it every record is one of the source. Two hours before
+                    # slot 0 cover one interval of an hourly source.
+                    source = await read_source(
+                        key=getattr(provider, "_raw_key", RAW_IMPORT_PRICE_KEY),
+                        start_datetime=grid.start.subtract(hours=2),
+                        end_datetime=last.add(seconds=1),
+                    )
+                    covered = source_coverage_end(
+                        grid, [to_datetime(moment) for moment in source.index], last
+                    )
+                    if covered is None:
+                        return 0
+                    last = covered
+                return published_slots(grid, last)
         except Exception as exc:
             logger.warning(
                 "The end of the published import prices cannot be read, even grid charging "

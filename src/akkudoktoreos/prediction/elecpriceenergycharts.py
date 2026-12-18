@@ -354,8 +354,10 @@ class ElecPriceEnergyCharts(ElecPriceProvider):
                 series_data = await self._parse_data(energy_charts_data)
                 if series_data.empty:
                     raise ValueError("No Energy-Charts electricity price data available")
-                self.highest_orig_datetime = to_datetime(series_data.index.max())
                 await self.key_from_series("elecprice_marketprice_raw_wh", series_data)
+                # Only once the prices are stored: a failed write keeps the history held and
+                # with it its end, so extrapolated prices do not count as prices of the source.
+                self.highest_orig_datetime = to_datetime(series_data.index.max())
                 self._market_updated(market)
                 # Reload after a successful fetch so prediction sees the new source data.
                 raw_series = None

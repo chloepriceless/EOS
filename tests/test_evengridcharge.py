@@ -18,6 +18,7 @@ from typing import Any, Optional, Sequence
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
+import pandas as pd
 import pytest
 from test_ohmrakel42ems import (  # noqa: F401  (registers the fixture)
     configure,
@@ -382,11 +383,11 @@ class TestSwitchedOff:
         new, _, _, out = even(problem, plan, settings, max_simulations=30)
         assert new is not None and out.simulations <= 30
 
-    @pytest.mark.parametrize(("budget", "changed"), [(24, False), (25, True)])
+    @pytest.mark.parametrize(("budget", "changed"), [(17, False), (18, True)])
     def test_the_final_check_of_the_plan_counts_as_a_simulation(
         self, monkeypatch: pytest.MonkeyPatch, budget: int, changed: bool
     ) -> None:
-        """The morning needs 24 simulations and one more for the check of the result."""
+        """The morning needs 17 simulations and one more for the check of the result."""
         simulated = 0
 
         def counting(module: Any) -> None:
@@ -512,6 +513,82 @@ class TestBlocks:
         new, _, _, _ = even(problem, plan_of(problem, [4000.0] + [0.0] * 23))
         assert new is not None
         assert levels(new) == pytest.approx([0.1] * 10 + [0.0] * 14)
+
+    def test_a_window_with_a_slot_that_charges_from_pv_is_not_spread(self) -> None:
+        """A block before may have changed which slots charge from PV: every window is checked."""
+        problem = small([30.0, 30.0], 0.0, 4000.0, 10_000.0, 20.0, pv_wh=[0.0, 300.0])
+        objective = Objective(problem, None)
+        work = evencharge_module._EvenCharging(
+            problem,
+            objective,
+            battery=0,
+            price_band_per_wh=HALF_CENT,
+            until_slot=2,
+            min_grid_import_w=0.0,
+            max_simulations=MAX_SIMULATIONS,
+        )
+        state = work.state(plan_of(problem, [4000.0, 0.0]))
+        assert state.sim.battery_pv_charge_wh[0, 1] > 100.0
+        assert work.try_window(state, 0, 1) is None
+
+    def test_equal_candidates_are_simulated_once(self) -> None:
+        """Nine slots take 500 W at most: most level steps change nothing there.
+
+        The evening after the block uses the energy, so charging late costs nothing more.
+        """
+        steps_of_50_w = tuple(step / 100.0 for step in range(101))
+        load_wh = [0.0] * 6 + [1125.0] * 9 + [1000.0] * 8
+        problem = small(
+            [30.0] * 15 + [50.0] * 8,
+            load_wh,
+            5000.0,
+            40_000.0,
+            20.0,
+            import_limit_w=5000.0,
+            charge_rates=steps_of_50_w,
+        )
+        charge_w = [5000.0] * 5 + [3000.0] + [0.0] * 17
+        plan = plan_of(problem, charge_w, discharging=range(15, 23))
+        new, before, after, out = even(problem, plan)
+        assert new is not None and out.simulations < MAX_SIMULATIONS
+        assert max(levels(new)) < 1.0
+        assert after.soc_wh(15) == pytest.approx(before.soc_wh(15), abs=1.0)
+
+    def test_the_slots_a_window_fills_count_the_energy_really_charged(self) -> None:
+        """The inverter lets 800 W through: a full level charges 200 Wh, two slots at 400 W."""
+        problem = small([30.0] * 48, 0.0, 4000.0, 20_000.0, 20.0)
+        limited = replace(problem.inverters[0], max_ac_charge_power_w=800.0)
+        problem = replace(problem, inverters=(limited,))
+        charge_w = [0.0] * 48
+        charge_w[20] = 4000.0
+        new, before, after, _ = even(problem, plan_of(problem, charge_w))
+        assert before.charged_wh(20) == pytest.approx(200.0)
+        assert new is not None
+        assert levels(new) == [0.0] * 20 + [0.1, 0.1] + [0.0] * 26
+
+    def test_a_block_that_stays_does_not_keep_the_slots_after_it(self) -> None:
+        """The first charging slot is at the lowest level already; the second takes the slot between."""
+        problem = small([30.8, 30.4, 30.0, 50.0], 0.0, 4000.0, 10_000.0, 20.0)
+        new, _, _, _ = even(problem, plan_of(problem, [400.0, 0.0, 4000.0, 0.0]))
+        assert new is not None and levels(new) == [0.1, 0.5, 0.5, 0.0]
+
+    def test_the_level_below_the_import_limit_follows_the_efficiency_curve(self) -> None:
+        """2095 W are left below the limit; at that load the inverter needs 2101 W for 2 kW.
+
+        The constant efficiency of 96 % would take 2 kW for fitting (2083 W).
+        """
+        problem = small([30.0, 30.0], [0.0, 726.25], 4000.0, 10_000.0, 20.0, import_limit_w=5000.0)
+        curved = replace(
+            problem.inverters[0],
+            ac_to_dc_efficiency=0.96,
+            ac_to_dc_efficiency_curve=((0.0, 0.95), (0.1, 0.953), (1.0, 0.97)),
+            max_ac_charge_power_w=5000.0,
+        )
+        problem = replace(problem, inverters=(curved,))
+        new, before, after, _ = even(problem, plan_of(problem, [4000.0, 0.0]))
+        assert float(np.max(before.sim.import_excess_wh)) <= 1e-6
+        assert new is not None and levels(new) == [0.6, 0.4]
+        assert float(np.max(after.sim.import_excess_wh)) <= 1e-6
 
     def test_a_slot_without_room_between_charging_slots_costs_no_simulations(self) -> None:
         """Below the import limit the middle slot of the second block can take no level.
@@ -1371,6 +1448,30 @@ class TestPublishedPrices:
         assert "end of the published import prices cannot be read" in caplog.text
         outcome = run_planning(task)
         assert np.array_equal(outcome.plan.battery_grid_charge, plain.plan.battery_grid_charge)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("missing", "expected"), [(None, 16), ("00:30", 2), ("00:00", 0)])
+    async def test_a_hole_in_the_source_prices_ends_the_published_slots(
+        self,
+        config_eos: ConfigEOS,
+        fake_measurement: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        missing: Optional[str],
+        expected: int,
+    ) -> None:
+        """The provider fills a missing quarter hour; it is not a price of its source."""
+        forecasts = {**night_forecasts(4), "electricity_price_per_wh": None}
+        self.predictions(monkeypatch, to_datetime("2026-11-20T03:45:00+01:00"))
+        stamps = pd.date_range(
+            "2026-11-19T22:00:00+01:00", "2026-11-20T03:45:00+01:00", freq="15min"
+        )
+        if missing is not None:
+            stamps = stamps[stamps != pd.Timestamp(f"2026-11-20T{missing}:00+01:00")]
+        source = pd.Series(0.0003, index=stamps)
+        price_provider = PlanningRequest.prediction.enabled_providers[1]
+        price_provider.key_to_raw_series = AsyncMock(return_value=source)
+        task = await night_task(config_eos, BAND_EUR_PER_KWH, forecasts=forecasts)
+        assert task.forecasts.published_price_slots == expected
 
     @pytest.mark.asyncio
     async def test_a_failed_update_of_the_predictions_counts_no_slot_as_published(

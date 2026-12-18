@@ -9,7 +9,7 @@ horizon are an error; a tail that is not completely covered is shortened to the 
 
 import math
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -292,6 +292,43 @@ def slice_forecasts(
         midnight_series=(pv, load, prices, tariffs),
         tail_limited_by=limiting,
     )
+
+
+def source_coverage_end(
+    grid: TimeGrid, source_times: Sequence[DateTime], last_published: DateTime
+) -> Optional[DateTime]:
+    """Return the start of the last source interval before the first hole in a source.
+
+    A provider fills an interval its source left out, so the last timestamp of the source alone
+    does not say that every interval before it was published. The intervals of the source are
+    as long as its two closest timestamps are apart.
+
+    Args:
+        grid: Time grid of the planning.
+        source_times: Timestamps the source published, in any order; at least from one source
+            interval before slot 0 on.
+        last_published: Start of the last interval the source published.
+
+    Returns:
+        ``last_published`` if the source has no hole from slot 0 on or has fewer than two
+        timestamps to judge by; the start of the last interval before the first hole
+        otherwise; None if slot 0 itself is not covered.
+    """
+    end = last_published.timestamp()
+    stamped = sorted((moment.timestamp(), moment) for moment in source_times)
+    stamped = [entry for entry in stamped if entry[0] <= end + 0.5]
+    if len(stamped) < 2:
+        return last_published
+    times = [entry[0] for entry in stamped]
+    step = min(right - left for left, right in zip(times, times[1:]) if right - left > 0.5)
+    start = grid.start.timestamp()
+    covering = [index for index, time in enumerate(times) if time <= start + 0.5]
+    if not covering or start - times[covering[-1]] >= step - 0.5:
+        return None
+    index = covering[-1]
+    while index + 1 < len(times) and times[index + 1] - times[index] <= step + 0.5:
+        index += 1
+    return stamped[index][1]
 
 
 def published_slots(grid: TimeGrid, last_published: Optional[DateTime]) -> Optional[int]:

@@ -827,6 +827,61 @@ class TestElecPriceEnergyCharts:
         assert len(raw_result) == 1
         assert not raw_result.isna().any()
 
+    @pytest.mark.asyncio
+    async def test_update_data_keeps_the_end_of_the_source_if_the_prices_are_not_stored(
+        self, provider
+    ):
+        """The end of the source prices only moves once they are stored.
+
+        A failed write is caught and the history held is extrapolated; the prices after its
+        end must not count as prices of the source then.
+        """
+        provider.config.prediction.hours = 48
+        start = to_datetime("2026-01-15 00:00:00", in_timezone="Europe/Berlin")
+        get_ems().set_start_datetime(start)
+        raw_start = start.subtract(days=35)
+
+        def source(slots: int) -> EnergyChartsElecPrice:
+            return EnergyChartsElecPrice(
+                license_info="",
+                unix_seconds=[int(raw_start.add(minutes=15 * i).timestamp()) for i in range(slots)],
+                price=[50.0 + float(i % 96) for i in range(slots)],
+                unit="EUR/MWh",
+                deprecated=False,
+            )
+
+        slots = int((start - raw_start).total_seconds() // 900) + 1
+
+        def fake_ets(history: np.ndarray, seasonal_periods: int, hours: int) -> np.ndarray:
+            return np.full(hours, 0.00005)
+
+        with (
+            patch.object(provider, "_request_forecast", return_value=source(slots)),
+            patch.object(ElecPriceEnergyCharts, "_predict_ets", side_effect=fake_ets),
+        ):
+            await provider.update_data(force_enable=True, force_update=True)
+        held = provider.highest_orig_datetime
+        assert held is not None
+
+        store = provider.key_from_series
+        calls = 0
+
+        async def failing_first_store(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("store failed")
+            return await store(*args, **kwargs)
+
+        with (
+            patch.object(provider, "_request_forecast", return_value=source(slots + 96)),
+            patch.object(ElecPriceEnergyCharts, "_predict_ets", side_effect=fake_ets),
+            patch.object(ElecPriceEnergyCharts, "key_from_series", side_effect=failing_first_store),
+        ):
+            await provider.update_data(force_enable=True, force_update=True)
+        assert calls >= 1
+        assert provider.highest_orig_datetime == held
+
     @pytest.mark.parametrize(
         "status_code, exception",
         [(400, requests.exceptions.HTTPError), (500, requests.exceptions.HTTPError), (200, None)],
