@@ -97,23 +97,40 @@ def test_the_retired_heat_source_fields_are_dropped_on_load() -> None:
         HeatSourceSettings.model_validate({**old, "unknown_field": 1})
 
 
-def test_search_settings() -> None:
-    default = SearchCommonSettings()
-    assert default.time_budget_seconds is None and default.effort == SearchEffort.NORMAL
-    assert OptimizationCommonSettings().search.model_dump() == default.model_dump()
-    assert SearchCommonSettings(time_budget_seconds=30, effort=SearchEffort.HIGH).effort == (
-        SearchEffort.HIGH
-    )
-    for invalid in ({"time_budget_seconds": 0}, {"effort": "EXTREME"}):
-        with pytest.raises(ValidationError):
-            SearchCommonSettings(**invalid)
+class TestSearchCommonSettings:
+    """Limits of the search and of the steps after it."""
+
+    def test_search_settings(self) -> None:
+        default = SearchCommonSettings()
+        assert default.time_budget_seconds is None and default.effort == SearchEffort.NORMAL
+        assert OptimizationCommonSettings().search.model_dump() == default.model_dump()
+        assert SearchCommonSettings(time_budget_seconds=30, effort=SearchEffort.HIGH).effort == (
+            SearchEffort.HIGH
+        )
+        for invalid in ({"time_budget_seconds": 0}, {"effort": "EXTREME"}):
+            with pytest.raises(ValidationError):
+                SearchCommonSettings(**invalid)
+
+    def test_even_grid_charge_price_band(self) -> None:
+        """Off by default; a price difference in EUR/kWh, never negative or without a value."""
+        assert SearchCommonSettings().even_grid_charge_price_band_eur_per_kwh == 0.0
+        band = SearchCommonSettings(even_grid_charge_price_band_eur_per_kwh=0.005)
+        assert band.even_grid_charge_price_band_eur_per_kwh == 0.005
+        invalid: tuple[Any, ...] = (-0.001, float("nan"), float("inf"), None, "wide")
+        for value in invalid:
+            with pytest.raises(ValidationError):
+                SearchCommonSettings(even_grid_charge_price_band_eur_per_kwh=value)
 
 
 def test_the_settings_load_from_a_configuration(config_eos: ConfigEOS) -> None:
     config_eos.merge_settings_from_dict(
         {
             "optimization": {
-                "search": {"time_budget_seconds": 12.5, "effort": "LOW"},
+                "search": {
+                    "time_budget_seconds": 12.5,
+                    "effort": "LOW",
+                    "even_grid_charge_price_band_eur_per_kwh": 0.005,
+                },
             },
             "devices": {
                 "grid_connection": {"import_limit_w": 9000, "import_limit_penalty_eur_per_kwh": 5},
@@ -129,6 +146,7 @@ def test_the_settings_load_from_a_configuration(config_eos: ConfigEOS) -> None:
     )
     assert config_eos.optimization.search.time_budget_seconds == 12.5
     assert config_eos.optimization.search.effort == SearchEffort.LOW
+    assert config_eos.optimization.search.even_grid_charge_price_band_eur_per_kwh == 0.005
     assert config_eos.devices.grid_connection.import_limit_w == 9000.0
     assert config_eos.devices.grid_connection.import_limit_penalty_eur_per_kwh == 5.0
     assert config_eos.devices.batteries is not None
@@ -162,6 +180,7 @@ def test_the_scope_labels_name_the_new_algorithm() -> None:
         (HeatSourceSettings, "protection_penalty_eur_per_kh"),
         (SearchCommonSettings, "time_budget_seconds"),
         (SearchCommonSettings, "effort"),
+        (SearchCommonSettings, "even_grid_charge_price_band_eur_per_kwh"),
         (DevicesCommonSettings, "grid_connection"),
         (DevicesCommonSettings, "heat_sources"),
         # Fields the former optimizers use are used by this one, too.

@@ -16,7 +16,7 @@ from akkudoktoreos.prediction.elecpricetibber import (
     ElecPriceTibberCommonSettings,
     TibberGraphQLResponse,
 )
-from akkudoktoreos.utils.datetimeutil import to_datetime
+from akkudoktoreos.utils.datetimeutil import compare_datetimes, to_datetime
 
 
 class _FakeEms:
@@ -422,6 +422,10 @@ class TestElecPriceTibber:
         assert steps == [900.0]
         # 00:00..06:00 inclusive at 15-min steps = 25 points (3 API + 22 forecast).
         assert len(stored) == 25
+        # The provider says where the prices of the API end and its forecast begins.
+        assert compare_datetimes(
+            tibber_provider.highest_orig_datetime, to_datetime("2026-07-09T00:30:00+00:00")
+        ).equal
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("consumption_amt_kwh", [0.0, 0.05])

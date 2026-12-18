@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## Unreleased
 
+### Planning and control
+
+- **Even grid charging at nearly equal prices.** With quarter-hour prices that differ by tenths
+  of a cent, a plan charged a battery with full power in single quarter hours and not at all in
+  between, and the full-power slots moved with every forecast. The new setting
+  `optimization.search.even_grid_charge_price_band_eur_per_kwh` spreads the same energy evenly
+  over slots whose import prices differ by at most this value, e.g. `0.005` for 0.5 ct/kWh. The
+  plan may cost at most this value more per kWh charged in such a block. Default `0`: off. It
+  applies with an optimization interval of 900 seconds and exactly one battery, see
+  [OHMRAKEL42 optimization](docs/akkudoktoreos/optimohmrakel42.md).
+
 ### REST API and EOSdash
 
 - EOS no longer logs a traceback for a client error (4xx), for example an invalid parameter, an

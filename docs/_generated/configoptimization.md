@@ -42,7 +42,8 @@
            },
            "search": {
                "time_budget_seconds": 30.0,
-               "effort": "NORMAL"
+               "effort": "NORMAL",
+               "even_grid_charge_price_band_eur_per_kwh": 0.0
            },
            "self_consumption_interpolator": "scipy"
        }
@@ -70,7 +71,8 @@
            },
            "search": {
                "time_budget_seconds": 30.0,
-               "effort": "NORMAL"
+               "effort": "NORMAL",
+               "even_grid_charge_price_band_eur_per_kwh": 0.0
            },
            "self_consumption_interpolator": "scipy",
            "horizon": 24,
@@ -80,7 +82,7 @@
 ```
 <!-- pyml enable line-length -->
 
-### Effort limits of the device by device search
+### Effort limits of the device by device search and the steps after it
 
 <!-- pyml disable line-length -->
 :::{table} optimization::search
@@ -90,6 +92,7 @@
 | Name | Type | Read-Only | Default | Description |
 | ---- | ---- | --------- | ------- | ----------- |
 | effort | `<enum 'SearchEffort'>` | `rw` | `NORMAL` | Search effort [LOW | NORMAL | HIGH]. Sets the resolution of the state grid and the number of passes over the devices. |
+| even_grid_charge_price_band_eur_per_kwh | `float` | `rw` | `0.0` | Width of the import price band within which the grid charging of a battery is spread evenly after the search [EUR/kWh]. Slots whose import prices differ by at most this value form a block that charges with the same power instead of full power in the cheapest slot. The plan may cost at most this value more per kWh charged in the block. Only with an optimization interval of 900 seconds, exactly one battery and up to the end of the published prices. 0 (default) switches it off. |
 | time_budget_seconds | `Optional[float]` | `rw` | `None` | Time after which the optimizer stops starting new search moves [s]. A move in progress finishes, and the planner may still try a bounded heat fallback for sources with no heat scheduled. The result is never worse than the start plan. None means no time limit. |
 :::
 <!-- pyml enable line-length -->
@@ -104,7 +107,8 @@
        "optimization": {
            "search": {
                "time_budget_seconds": null,
-               "effort": "NORMAL"
+               "effort": "NORMAL",
+               "even_grid_charge_price_band_eur_per_kwh": 0.0
            }
        }
    }

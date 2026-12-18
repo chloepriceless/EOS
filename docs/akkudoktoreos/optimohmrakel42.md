@@ -140,12 +140,55 @@ and can report a target and lower limit below protection.
 | `devices.heat_sources.<id>.comfort_penalty_eur_per_kh`, `protection_penalty_eur_per_kh` | Default 100 and 1000 |
 | `optimization.search.time_budget_seconds` | Stop starting new search moves after this time |
 | `optimization.search.effort` | `LOW`, `NORMAL` (default) or `HIGH` |
+| `optimization.search.even_grid_charge_price_band_eur_per_kwh` | Price band of even grid charging, default 0 (off) |
 
 After the time budget expires, the planner finishes a move in progress and may try a bounded
 heat fallback for sources with no heat scheduled.
 
 All settings are listed in the [configuration reference](../_generated/config.md) with their
 scope label `OHMRAKEL42`.
+
+### Even grid charging at nearly equal prices
+
+The optimizer takes the charge efficiency of a battery as independent of the charge power. With
+quarter-hour prices that differ by tenths of a cent, full power in the cheapest quarter hour is
+then always a little cheaper than even charging. The plan jumps between full power and no
+charging, and the full-power slots move with every new forecast.
+
+`optimization.search.even_grid_charge_price_band_eur_per_kwh` switches on a step after the
+search. It takes slots that follow each other in which the battery is held or charges from the
+grid and whose import prices differ by at most the band. In such a block it spreads the same
+energy evenly: all slots charge on the same level, the cheapest ones one level higher. A morning
+with 24, 0, 4.8, 0, 21.6, 0 and 0 kW in seven quarter hours between 33.11 and 33.55 ct/kWh
+becomes seven quarter hours with 7.2 kW. With a band of `0.005` (0.5 ct/kWh) this costs
+1.8 ct more for the day.
+
+The band is the largest price difference inside a block and the most the plan may cost more
+per kWh charged in the block. The default `0` switches the step off.
+
+The step changes a block only if the simulation of the new plan shows that
+
+- nothing but grid charging changes inside the block; outside of it no slot charges more from
+  the grid or less from PV, and feed-in does not grow,
+- every slot that charged before still charges, without a gap after the first charging slot,
+- the state of charge from the end of the block on is nowhere lower than before,
+- the reserve, a due full charge, vehicle targets, the grid import limit and the comfort of the
+  heat pump are met as before, and
+- the objective and the cost of the grid import each rise by at most the band for every kWh
+  charged in the block.
+
+Otherwise the block stays as the search planned it. The step also leaves the plan alone
+
+- with an optimization interval of 3600 seconds (hourly slots carry averaged prices),
+- with more than one battery,
+- in slots in which the battery charges from PV,
+- after the last price the price provider has from its source, where it extends the prices
+  with a forecast of its own, and
+- if it would need more than 1000 simulations or fails; the log says so.
+
+The solution reports the step in `statistics.even_grid_charge` (`changed_slots`,
+`simulations`, and `failed` after an error). The next run starts its search from the plan of the
+search, not from the spread plan.
 
 ### Every device is taken over
 

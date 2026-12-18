@@ -7,6 +7,7 @@ would be read; everything else comes from the configuration.
 
 """
 
+from dataclasses import replace
 from datetime import datetime
 from typing import Annotated, Optional
 
@@ -33,6 +34,7 @@ from akkudoktoreos.optimization.request.grid import (
     Forecasts,
     TimeGrid,
     build_time_grid,
+    published_slots,
     read_series,
     slice_forecasts,
 )
@@ -51,6 +53,7 @@ from akkudoktoreos.optimization.searchsettings import SearchEffort
 from akkudoktoreos.optimization.solutionmodel import PlanningWarning
 from akkudoktoreos.optimization.terminalvalue import trailing_window
 from akkudoktoreos.prediction.presence import PresenceAbsence
+from akkudoktoreos.utils.datetimeutil import to_datetime
 
 # Effort levels of the search: transitions per single device planning and passes over the devices.
 EFFORT_DP_TRANSITIONS = {
@@ -59,6 +62,9 @@ EFFORT_DP_TRANSITIONS = {
     SearchEffort.HIGH: 100_000,
 }
 EFFORT_MAX_PASSES = {SearchEffort.LOW: 4, SearchEffort.NORMAL: 8, SearchEffort.HIGH: 12}
+
+# Prediction key of the import price.
+IMPORT_PRICE_KEY = "elecprice_marketprice_wh"
 
 
 class RuntimeForecasts(PydanticBaseModel):
@@ -144,6 +150,16 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
             observation=ems.observation_datetime,
         )
         forecasts, forecast_warnings = await self._forecasts(grid)
+        # The setting is a price per kWh, the problem counts in Wh.
+        even_grid_charge_price_band_per_wh = (
+            settings.search.even_grid_charge_price_band_eur_per_kwh / 1000
+        )
+        if (
+            even_grid_charge_price_band_per_wh > 0.0
+            and self.forecasts.electricity_price_per_wh is None
+        ):
+            # Only even grid charging asks where the published prices end.
+            forecasts = replace(forecasts, published_price_slots=self._published_price_slots(grid))
         devices = await DeviceResolver(
             grid,
             dict(self.soc),
@@ -184,6 +200,7 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
             thermal=tuple(thermal),
             appliance_inputs=tuple(devices.appliance_inputs),
             warnings=tuple(forecast_warnings) + tuple(devices.warnings) + tuple(warnings),
+            even_grid_charge_price_band_per_wh=even_grid_charge_price_band_per_wh,
         )
 
     async def _forecasts(self, grid: TimeGrid) -> tuple[Forecasts, list[PlanningWarning]]:
@@ -222,9 +239,38 @@ class PlanningRequest(ConfigMixin, MeasurementMixin, PredictionMixin, PydanticBa
 
         pv = await series(supplied.pv_forecast_wh, "pvforecast_ac_power", energy=True)
         load = await series(supplied.total_load, "loadforecast_power_w", energy=True)
-        prices = await series(supplied.electricity_price_per_wh, "elecprice_marketprice_wh")
+        prices = await series(supplied.electricity_price_per_wh, IMPORT_PRICE_KEY)
         tariffs = await series(supplied.feed_in_tariff_per_wh, "feed_in_tariff_wh")
         return slice_forecasts(grid, pv, load, prices, tariffs), warnings
+
+    def _published_price_slots(self, grid: TimeGrid) -> Optional[int]:
+        """Return the number of slots whose import price the provider has from its source.
+
+        Providers that extend their series with prices of their own keep the start of the last
+        interval of their source in ``highest_orig_datetime``.
+
+        Returns:
+            The number of slots from slot 0 on. 0 while such a provider does not know the end
+            of its source prices, or if it cannot be read (a warning is logged): no slot then
+            counts as published. None for a provider that does not extend its prices: all
+            slots count.
+        """
+        try:
+            for provider in self.prediction.enabled_providers:
+                if IMPORT_PRICE_KEY not in provider.record_keys:
+                    continue
+                if not hasattr(provider, "highest_orig_datetime"):
+                    return None
+                last = provider.highest_orig_datetime
+                return 0 if last is None else published_slots(grid, to_datetime(last))
+        except Exception as exc:
+            logger.warning(
+                "The end of the published import prices cannot be read, even grid charging "
+                "is skipped: {!r}",
+                exc,
+            )
+            return 0
+        return None
 
     def _problem(
         self,

@@ -12,7 +12,7 @@ from akkudoktoreos.config.configabc import SettingsBaseModel
 from akkudoktoreos.core.pydantic import PydanticBaseModel
 from akkudoktoreos.prediction.elecpriceabc import ElecPriceProvider
 from akkudoktoreos.prediction.predictionabc import cache_request
-from akkudoktoreos.utils.datetimeutil import to_datetime, to_duration
+from akkudoktoreos.utils.datetimeutil import DateTime, to_datetime, to_duration
 
 TIBBER_GRAPHQL_URL = "https://api.tibber.com/v1-beta/gql"
 TIBBER_DAILY_SEASONAL_HOURS = 24 * 7
@@ -174,6 +174,8 @@ class ElecPriceTibber(ElecPriceProvider):
     ``elecprice_marketprice_raw_wh``; ElecFee consumption fees are added on top like
     for every provider, so they should stay zero with this provider.
     """
+
+    highest_orig_datetime: Optional[DateTime] = None
 
     @classmethod
     def provider_id(cls) -> str:
@@ -391,6 +393,7 @@ class ElecPriceTibber(ElecPriceProvider):
         slots_per_hour = round(3600 / resolution_seconds)
 
         highest_orig_datetime = to_datetime(series_data.index.max())
+        self.highest_orig_datetime = highest_orig_datetime
         # ``total`` is the end-customer price. It is the raw series all the same, so the
         # shared fee path stays the only writer of the price the optimizer reads.
         await self.key_from_series("elecprice_marketprice_raw_wh", series_data)

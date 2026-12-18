@@ -26,7 +26,7 @@ class SearchEffort(StrEnum):
 
 
 class SearchCommonSettings(SettingsBaseModel):
-    """Effort limits of the device by device search."""
+    """Effort limits of the device by device search and the steps after it."""
 
     time_budget_seconds: Optional[float] = Field(
         default=None,
@@ -52,5 +52,23 @@ class SearchCommonSettings(SettingsBaseModel):
                 "Sets the resolution of the state grid and the number of passes over the devices."
             ),
             "examples": ["NORMAL", "LOW"],
+        },
+    )
+    even_grid_charge_price_band_eur_per_kwh: float = Field(
+        default=0.0,
+        ge=0,
+        allow_inf_nan=False,
+        json_schema_extra={
+            "x-scope": [str(ConfigScope.OHMRAKEL42)],
+            "description": (
+                "Width of the import price band within which the grid charging of a battery "
+                "is spread evenly after the search [EUR/kWh]. Slots whose import prices differ "
+                "by at most this value form a block that charges with the same power instead "
+                "of full power in the cheapest slot. The plan may cost at most this value more "
+                "per kWh charged in the block. Only with an optimization interval of 900 "
+                "seconds, exactly one battery and up to the end of the published prices. "
+                "0 (default) switches it off."
+            ),
+            "examples": [0.0, 0.005],
         },
     )

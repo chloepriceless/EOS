@@ -5,7 +5,9 @@ meant for an executor. A previous plan (``WarmStart``) is moved by the elapsed s
 improved; devices an event concerns (``changed_devices``) are planned first. A plan that
 violates the allowed control values, or a control no operation mode carries, is an error with
 the cause, never replaced by another plan; the exception is the heat plan of a thermal device,
-which never cancels a run (see ``_hold_valid_heat``).
+which never cancels a run (see ``_hold_valid_heat``). After the search an optional step spreads
+grid charging evenly over slots with nearly equal import prices (see ``_even_grid_charge``); the
+next run still starts from the plan of the search.
 """
 
 import math
@@ -36,6 +38,7 @@ from akkudoktoreos.optimization.search import (
     check_plan,
     shift_plan,
 )
+from akkudoktoreos.optimization.search.evencharge import even_grid_charge
 from akkudoktoreos.optimization.solution import (
     PlanningOutcome,
     build_outcome,
@@ -245,6 +248,44 @@ def _protection_warnings(task: PlanningTask, result: SimulationResult) -> list[P
     return warnings
 
 
+def _even_grid_charge(
+    task: PlanningTask, objective: Objective, found: SearchResult
+) -> tuple[SearchResult, Optional[dict[str, Any]]]:
+    """Spread grid charging evenly over slots with nearly equal import prices, if configured.
+
+    The step never cancels a run: if it fails, the plan of the search stays and a warning is
+    logged. Slots after the published prices are left alone.
+
+    Returns:
+        The result with the smoothed plan and its objective (or ``found`` itself), and the
+        figures of the step for the statistics, None if the step is switched off.
+    """
+    band = task.even_grid_charge_price_band_per_wh
+    if not band > 0.0:
+        return found, None
+    try:
+        even = even_grid_charge(
+            task.problem,
+            objective,
+            found.plan,
+            task.space,
+            task.search,
+            price_band_per_wh=band,
+            until_slot=task.forecasts.published_price_slots,
+        )
+    except Exception as exc:
+        logger.warning("Even grid charging failed, the plan of the search stays: {!r}", exc)
+        return found, {"changed_slots": 0, "simulations": 0, "failed": True}
+    if even.plan is None or even.objective is None:
+        return found, {"changed_slots": 0, "simulations": even.simulations}
+    changed = int(np.count_nonzero(even.plan.battery_grid_charge != found.plan.battery_grid_charge))
+    logger.info("Even grid charging changed {} slots ({} simulations).", changed, even.simulations)
+    return (
+        replace(found, plan=even.plan, objective=even.objective),
+        {"changed_slots": changed, "simulations": even.simulations},
+    )
+
+
 def _plan(
     task: PlanningTask,
     previous: Optional[WarmStart],
@@ -271,6 +312,8 @@ def _plan(
             "The objective of the plan is not finite. Check for very large prices, penalties and "
             "values of vehicle energy (soc_value_steps)."
         )
+    search_plan = found.plan
+    found, even_statistics = _even_grid_charge(task, objective, found)
     result = simulate(problem, found.plan)
     stats = found.stats
     statistics: dict[str, Any] = {
@@ -289,6 +332,8 @@ def _plan(
         "clipped_slots": stats.clipped_slots,
         "seconds": round(stats.seconds.get("total", 0.0), 3),
     }
+    if even_statistics is not None:
+        statistics["even_grid_charge"] = even_statistics
     failed = stats.unchanged.get("thermal_failed", 0)
     task = replace(task, warnings=task.warnings + tuple(_protection_warnings(task, result)))
     if held:
@@ -342,4 +387,5 @@ def _plan(
             objective.terminal_energy_wh(result.final_soc_wh),
             objective.curve,
         ),
+        search_plan=None if found.plan is search_plan else search_plan,
     )

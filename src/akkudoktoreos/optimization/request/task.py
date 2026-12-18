@@ -30,6 +30,8 @@ class PlanningTask:
         thermal: The thermal devices with the comfort bands they were built from.
         warnings: Parts the request left out or adjusted (heat pumps that could not be set up,
             a vehicle deadline moved to the first slot), copied into the solution.
+        even_grid_charge_price_band_per_wh: Width of the import price band within which grid
+            charging is spread evenly after the search [EUR/Wh]; 0 switches the step off.
     """
 
     problem: PlanningProblem
@@ -46,3 +48,4 @@ class PlanningTask:
     thermal: tuple[ThermalDeviceInfo, ...] = field(default_factory=tuple)
     appliance_inputs: tuple[AppliancePlanInput, ...] = ()
     warnings: tuple[PlanningWarning, ...] = ()
+    even_grid_charge_price_band_per_wh: float = 0.0

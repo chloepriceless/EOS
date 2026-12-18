@@ -405,6 +405,8 @@ class PlanningOutcome:
         optimization_solution: The series per slot.
         energy_management_plan: The instructions.
         thermal_plans: One plan per heat source.
+        search_plan: The plan the search found, where a step after the search changed it
+            (even grid charging); None if ``plan`` is the plan of the search.
     """
 
     task: PlanningTask
@@ -415,6 +417,15 @@ class PlanningOutcome:
     optimization_solution: OptimizationSolution
     energy_management_plan: EnergyManagementPlan
     thermal_plans: tuple[ThermalPlan, ...]
+    search_plan: Optional[Plan] = None
+
+    @property
+    def warm_start_plan(self) -> Plan:
+        """The plan the next run starts from: the plan of the search.
+
+        A step after the search must not change what later runs find.
+        """
+        return self.plan if self.search_plan is None else self.search_plan
 
 
 # ---------------------------------------------------------------------------------------
@@ -1022,11 +1033,13 @@ def build_outcome(
     warm_started: bool,
     terminal_value: Optional[TerminalValueReport] = None,
     plan_ttl_seconds: int = 1800,
+    search_plan: Optional[Plan] = None,
 ) -> PlanningOutcome:
     """Build the solution, the series, the instructions and the thermal plans of a plan.
 
     All representations exist before any is published; an error (for example a control no
-    operation mode carries) raises here.
+    operation mode carries) raises here. ``search_plan`` is the plan the search found if a
+    step after the search changed ``plan``.
     """
     parts = {
         "balance_eur": breakdown.balance_eur,
@@ -1098,4 +1111,5 @@ def build_outcome(
         optimization_solution=optimization_solution,
         energy_management_plan=instructions,
         thermal_plans=thermal,
+        search_plan=search_plan,
     )

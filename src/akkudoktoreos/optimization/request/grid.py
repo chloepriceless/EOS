@@ -141,6 +141,10 @@ class Forecasts:
         midnight_series: Original common-length series from midnight for compatibility responses.
         tail_limited_by: Series that end before the requested tail, only for reports.
         display_temperatures: Optional display series supplied to the compatibility endpoint.
+        published_price_slots: Number of slots from slot 0 on whose import price the provider
+            has from its source; the slots after them carry prices the provider extrapolated.
+            None for supplied prices and for a provider that does not extrapolate: all slots
+            then count as published. Only set when even grid charging is switched on.
     """
 
     pv_wh: np.ndarray
@@ -151,6 +155,7 @@ class Forecasts:
     midnight_series: Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
     tail_limited_by: tuple[str, ...] = ()
     display_temperatures: Optional[tuple[Optional[float], ...]] = None
+    published_price_slots: Optional[int] = None
 
     @property
     def tail_slots(self) -> int:
@@ -287,6 +292,24 @@ def slice_forecasts(
         midnight_series=(pv, load, prices, tariffs),
         tail_limited_by=limiting,
     )
+
+
+def published_slots(grid: TimeGrid, last_published: Optional[DateTime]) -> Optional[int]:
+    """Return the number of slots from slot 0 on that a source has published values for.
+
+    Args:
+        grid: Time grid of the planning.
+        last_published: Start of the last interval the source published, None if unknown.
+
+    Returns:
+        The slots that start at or before ``last_published``, which may be more than the grid
+        has; None if ``last_published`` is None. Such a slot lies completely within published
+        intervals while it is not longer than an interval of the source (quarter-hour slots
+        with quarter-hour or hourly prices).
+    """
+    if last_published is None:
+        return None
+    return max(grid.slot_of(last_published) + 1, 0)
 
 
 def without_missing(series: pd.Series) -> pd.Series:
