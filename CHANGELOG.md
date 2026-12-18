@@ -31,6 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `PUT /v1/config/{path}` answer 500 when an unexpected exception occurs. Before,
   `PUT /v1/resource/status` and the two configuration routes answered 400 for every exception.
   `GET /pvforecast` answered 404 when EOS could not read the forecast.
+- `POST /gesamtlast` answers 400 when an item of `measured_data` has no `time` or no `Last`. Before,
+  it answered 404.
 
 ## 0.4.1
 
@@ -57,6 +59,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   prices, and thermal plans can have more than 384 slots.
 - **Device ids.** Ids containing `@` keep their own Node-RED values. EOS stops the planning if the
   results of two devices would have the same name.
+- **New setting: hold of the slot carried out now.** With
+  `optimization.search.active_slot_hold_eur` greater than 0 a run keeps the mode and level of the
+  current slot from the last plan unless changing them saves more than that amount. Between two
+  runs in the same slot a small change of the state of charge or of a price could flip the
+  battery mode or the vehicle level and back. Safety changes (allowed values, battery reserve,
+  grid import limit) and events for a planned device are never held back, and the first run of
+  a new slot is not held. The default 0 keeps the previous behavior.
 
 ### Forecasts and measurements
 

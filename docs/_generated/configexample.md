@@ -352,6 +352,7 @@
            "search": {
                "time_budget_seconds": 30.0,
                "effort": "NORMAL",
+               "active_slot_hold_eur": 0.0,
                "even_grid_charge_price_band_eur_per_kwh": 0.0
            },
            "self_consumption_interpolator": "scipy"
