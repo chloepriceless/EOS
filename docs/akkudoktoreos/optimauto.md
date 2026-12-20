@@ -388,27 +388,26 @@ How the reserve is kept for that consumption depends on what controls the batter
 
 - With threshold peak shaving (`adapter_supports_peak_shaving`: the adapter or flow applies
   `peak_shaving_threshold_w` of the instructions), the instructions of the battery inside a
-  reserve window carry the grid import the plan expects in that time step as the threshold,
-  plus 300 W only where the battery may discharge for the house. Where the reserve limits what the
-  battery gives the house (the battery is at its reserve, or the plan discharges it down to the
-  reserve in that time step), the instruction holds the battery (`NON_EXPORT`, or `IDLE` without
-  PV charging) instead of letting it discharge for the house. Kept at the threshold, the battery
-  delivers what the plan discharges, stops at the reserve by itself and covers from the reserve
-  only what the house draws beyond the plan.
+  reserve window carry the grid import the plan expects in that time step as the threshold.
+  Where the reserve limits what the battery gives the house (the battery is at its reserve, or the
+  plan discharges it down to the reserve in that time step), the instruction holds the battery
+  (`NON_EXPORT`, or `IDLE` without PV charging) instead of letting it discharge for the house.
+  Kept at the threshold, the battery delivers what the plan discharges, stops at the reserve by
+  itself and covers from the reserve only what the house draws beyond the plan.
   The planned consumption does not use the reserve. The plan and the series of the solution
   stay as simulated; only the instructions differ.
 
-  Some time steps differ. Where the instruction holds the battery, because the reserve limits the
-  planned discharge or because the plan itself does not discharge the battery, the threshold is the
-  planned import without the 300 W: a held battery covers nothing by itself, so every watt beyond
-  the planned import is consumption the plan does not contain, and a margin would leave it to the
-  grid. This includes the ordinary deviation of the load from its forecast: in such a time step it
-  comes from the reserve. In a time step in which the plan charges the battery from the grid, the
-  reserve sets no threshold: what the house draws there comes from the grid, and the charge of the
-  reserve is not cut for it. The same holds while a periodic full charge is held, in which the
-  battery must not discharge. A battery that starts a run inside a window at its minimum SoC has no
-  reserve left to keep: its time steps carry no threshold of the reserve until the plan has refilled
-  the reserve.
+  The threshold takes effect where the instruction holds the battery, because the reserve limits
+  the planned discharge or because the plan itself does not discharge the battery: a held battery
+  covers nothing by itself, so every watt beyond the planned import is consumption the plan does
+  not contain. This includes the ordinary deviation of the load from its forecast: in such a time
+  step it comes from the reserve. Where the instruction lets the battery discharge for the house,
+  the battery covers the load anyway and the threshold changes nothing. In a time step in which
+  the plan charges the battery from the grid, the reserve sets no threshold: what the house draws
+  there comes from the grid, and the charge of the reserve is not cut for it. The same holds while
+  a periodic full charge is held, in which the battery must not discharge. A battery that starts a
+  run inside a window at its minimum SoC has no reserve left to keep: its time steps carry no
+  threshold of the reserve until the plan has refilled the reserve.
 
   The threshold is a power, while the plan knows the energy of each time step. A vehicle that is
   full after a part of the time step counts with its rated charge power at the planned level for

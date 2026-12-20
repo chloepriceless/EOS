@@ -10,11 +10,11 @@ likely and grid energy is expensive:
   what the forecast needs there. The reserve is for what the plan does not contain.
 - With an executor that applies the import threshold of the instructions
   (``adapter_supports_peak_shaving``), the instructions of the battery inside a window carry
-  the grid import the plan expects in that slot plus a margin as a threshold
-  (``reserve_import_threshold_w``, sent as ``peak_shaving_threshold_w``), and where the reserve
-  limits the planned discharge the instruction holds the battery. The margin is left out in
-  such a held slot: there every watt above the planned import is consumption the plan does not
-  contain, and the held battery covers nothing else. A slot in which the plan charges the
+  the grid import the plan expects in that slot as a threshold (``reserve_import_threshold_w``,
+  sent as ``peak_shaving_threshold_w``), and where the reserve limits the planned discharge the
+  instruction holds the battery. In a held slot every watt above the planned import is
+  consumption the plan does not contain; where the instruction lets the battery discharge for
+  the house, the threshold changes nothing. A slot in which the plan charges the
   battery from the grid or holds a full charge has no threshold of the reserve. The executor
   covers what the house draws beyond the plan from the battery, down to its minimum SoC, and
   leaves the reserve alone otherwise. No price or penalty decides about the use of the reserve.
@@ -54,12 +54,6 @@ from akkudoktoreos.utils.datetimeutil import DateTime, start_of_day, to_duration
 # morning until the end of the evening peak.
 DEFAULT_RESERVE_WINDOW_START = "06:00"
 DEFAULT_RESERVE_WINDOW_DURATION = "16 hours"
-
-# Grid import above the planned one that a battery does not cover inside a reserve window [W]:
-# the load never follows its forecast exactly, and without a margin every small excess would be
-# taken from energy the plan has for later. Not in a slot the reserve holds the battery: there a
-# lasting excess below the margin would never reach the reserve.
-RESERVE_IMPORT_MARGIN_W = 300.0
 
 
 def default_reserve_time_windows() -> TimeWindowSequence:
@@ -451,18 +445,16 @@ def reserve_targets(
     )
 
 
-def reserve_import_threshold_w(
-    planned_import_w: float, margin_w: float = RESERVE_IMPORT_MARGIN_W
-) -> float:
+def reserve_import_threshold_w(planned_import_w: float) -> float:
     """Return the grid import above which a battery covers the house inside a reserve window.
 
-    The planned import of the slot plus a margin, rounded up to a whole watt. Where the
-    instruction holds the battery the caller passes no margin: there every watt above the
-    planned import, the ordinary deviation of the load from its forecast included, comes from
-    the reserve.
+    The planned import of the slot, rounded up to a whole watt. Where the instruction holds the
+    battery, every watt above it, the ordinary deviation of the load from its forecast
+    included, comes from the reserve. Where the instruction lets the battery discharge for the
+    house, the battery covers the load anyway, and the threshold changes nothing
+    (``FRBCInstruction.peak_shaving_threshold_w``).
 
     Args:
         planned_import_w: Grid import power the plan expects in the slot [W].
-        margin_w: Import above the planned one that is not covered [W].
     """
-    return float(math.ceil(max(planned_import_w, 0.0) + max(margin_w, 0.0) - 1e-9))
+    return float(math.ceil(max(planned_import_w, 0.0) - 1e-9))

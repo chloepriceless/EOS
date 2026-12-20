@@ -17,9 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **Battery reserve for unplanned consumption only.** With an adapter or flow that applies the
   import threshold of the instructions (`adapter_supports_peak_shaving`), the instructions of a
   battery inside its reserve windows now carry the grid import the plan expects as
-  `peak_shaving_threshold_w` (with a margin of 300 W only where the battery may discharge for the
-  house; not while the plan charges the battery from the grid), and hold the battery where the
-  reserve limits the planned discharge. The battery then covers from the reserve what the house
+  `peak_shaving_threshold_w` (not while the plan charges the battery from the grid), and hold the
+  battery where the reserve limits the planned discharge. The battery then covers from the reserve what the house
   draws beyond the plan, and the planned consumption no longer uses the reserve up. The plan itself
   does not change. Without `adapter_supports_peak_shaving` nothing changes: a battery at its reserve
   is still sent as "discharge allowed". [#1761](https://github.com/Akkudoktor-EOS/EOS/pull/1761)

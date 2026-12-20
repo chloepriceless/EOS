@@ -5,7 +5,7 @@ The settings and their meaning are those of the reserve of the GENETIC optimizer
 reserve by each window start, charging from the grid in the cheapest slots before it if needed,
 and planned discharge stops at the reserve inside the windows. With an executor that applies
 the import threshold of the instructions (``adapter_supports_peak_shaving``) the instructions
-inside a window carry the planned grid import plus a margin as that threshold and hold the
+inside a window carry the planned grid import as that threshold and hold the
 battery where the reserve limits the planned discharge: the reserve covers only what the house
 draws beyond the plan. Without such an executor a slot the plan only holds at the reserve is sent
 as "discharge allowed" so that the real battery covers unplanned consumption.
@@ -41,7 +41,6 @@ from akkudoktoreos.optimization.kernel.problem import GridConnection
 from akkudoktoreos.optimization.objective import Objective, ObjectiveSettings
 from akkudoktoreos.optimization.planner import run_planning
 from akkudoktoreos.optimization.reserve import (
-    RESERVE_IMPORT_MARGIN_W,
     ReserveTargets,
     default_reserve_time_windows,
     reserve_import_threshold_w,
@@ -881,11 +880,11 @@ def _instructed(
     return rows
 
 
-def test_the_import_threshold_is_the_planned_import_plus_a_margin() -> None:
-    assert reserve_import_threshold_w(180.2) == 481.0
-    assert reserve_import_threshold_w(0.0) == RESERVE_IMPORT_MARGIN_W
-    assert reserve_import_threshold_w(-5.0) == RESERVE_IMPORT_MARGIN_W
-    assert reserve_import_threshold_w(180.2, 0.0) == 181.0
+def test_the_import_threshold_is_the_planned_import() -> None:
+    assert reserve_import_threshold_w(180.2) == 181.0
+    assert reserve_import_threshold_w(181.0) == 181.0
+    assert reserve_import_threshold_w(0.0) == 0.0
+    assert reserve_import_threshold_w(-5.0) == 0.0
 
 
 class TestReserveInstructions:
@@ -914,7 +913,7 @@ class TestReserveInstructions:
             mode, _, threshold = rows[slot]
             assert mode == BatteryOperationMode.NON_EXPORT
             # Held by the reserve: every watt beyond the plan is unplanned, no margin.
-            assert threshold == reserve_import_threshold_w(float(planned_w[slot]), 0.0)
+            assert threshold == reserve_import_threshold_w(float(planned_w[slot]))
         # After the window: no threshold of the reserve.
         assert rows[16][2] is None
         # The control values, and the series derived from them alone, stay "discharge allowed".
@@ -972,6 +971,41 @@ class TestReserveInstructions:
         assert second.breakdown.total_eur == pytest.approx(first.breakdown.total_eur)
 
     @pytest.mark.asyncio
+    async def test_a_discharge_for_the_house_carries_the_planned_import_alone(
+        self, config_eos: ConfigEOS, fake_measurement: Any
+    ) -> None:
+        """Above the reserve the battery discharges for the house: no import is left over to it.
+
+        There the battery covers the load anyway, and a threshold changes nothing
+        (``FRBCInstruction.peak_shaving_threshold_w``): a margin on the planned import would be
+        sent without effect.
+        """
+        prices = [0.000450 if 17 <= hour % 24 < 21 else 0.000330 for hour in range(48)]
+        task, outcome = await _plan(
+            config_eos,
+            soc=90.0,
+            start=f"{DAY}T06:00:00+01:00",
+            prices=prices,
+            load_w=800.0,
+            battery={
+                "reserve_soc_percentage": 40,
+                "reserve_soc_time_windows": DAY_WINDOW,
+                **SHAVING,
+            },
+        )
+        planned_w = planned_import_w(task.problem, outcome.plan, outcome.result)
+        discharging = [
+            (slot, threshold)
+            for slot, (mode, _, threshold) in enumerate(_instructed(task, outcome)[:16])
+            if mode == BatteryOperationMode.SELF_CONSUMPTION
+        ]
+        assert discharging
+        for slot, threshold in discharging:
+            # The planned import rounded up to a whole watt, nothing on top.
+            assert threshold is not None
+            assert 0.0 <= threshold - float(planned_w[slot]) < 1.0
+
+    @pytest.mark.asyncio
     async def test_a_discharge_down_to_the_reserve_is_sent_as_the_planned_import(
         self, config_eos: ConfigEOS, fake_measurement: Any
     ) -> None:
@@ -1001,12 +1035,12 @@ class TestReserveInstructions:
         rows = _instructed(task, outcome)
         assert rows[0][0] == BatteryOperationMode.NON_EXPORT
         assert rows[0][2] == reserve_import_threshold_w(
-            float(result.grid_import_wh[0]) / hours, 0.0
+            float(result.grid_import_wh[0]) / hours
         )
         # At the reserve: hold, and cover the import above the planned one (no margin).
         assert rows[1][0] == BatteryOperationMode.NON_EXPORT
         assert rows[1][2] == reserve_import_threshold_w(
-            float(result.grid_import_wh[1]) / hours, 0.0
+            float(result.grid_import_wh[1]) / hours
         )
         # Both slots hold: the second instruction exists because of its threshold alone.
         assert rows[1][2] != rows[0][2]
@@ -1051,7 +1085,7 @@ class TestReserveInstructions:
         )
         thresholds = [row[2] for row in _instructed(task, outcome)]
         planned_w = outcome.result.grid_import_wh / task.problem.slot_duration_h
-        reserve_w = reserve_import_threshold_w(float(planned_w[0]), 0.0)
+        reserve_w = reserve_import_threshold_w(float(planned_w[0]))
         assert 100.0 < reserve_w < 5000.0
         assert thresholds[0] == min(float(limit_w), reserve_w)
         assert thresholds[16] == float(limit_w)
@@ -1105,7 +1139,7 @@ class TestReserveInstructions:
     async def test_a_battery_at_its_reserve_is_held_where_pv_covers_the_load(
         self, config_eos: ConfigEOS, fake_measurement: Any
     ) -> None:
-        """Nothing to discharge in the forecast: still a hold, so the margin is left out."""
+        """Nothing to discharge in the forecast: still a hold with the planned import."""
         forecasts = _forecasts([0.000310] * 48)
         forecasts["pv_forecast_wh"] = [1000.0 if 6 <= hour < 8 else 0.0 for hour in range(48)]
         task = await resolve_task(
@@ -1128,7 +1162,7 @@ class TestReserveInstructions:
         assert float(outcome.result.discharge_raw_wh[0, 0]) == pytest.approx(0.0, abs=1e-6)
         mode, _, threshold = _instructed(task, outcome)[0]
         assert mode == BatteryOperationMode.NON_EXPORT
-        assert threshold == reserve_import_threshold_w(planned_w, 0.0)
+        assert threshold == reserve_import_threshold_w(planned_w)
 
     @pytest.mark.asyncio
     async def test_the_threshold_is_a_power_also_in_a_first_slot_already_running(
@@ -1452,7 +1486,7 @@ class TestLoadMarginWithThreshold:
         for slot in range(16):
             mode, _, threshold = rows[slot]
             assert mode == BatteryOperationMode.NON_EXPORT
-            assert threshold == reserve_import_threshold_w(float(planned_w[slot]), 0.0)
+            assert threshold == reserve_import_threshold_w(float(planned_w[slot]))
         assert rows[16][2] is None
 
 
@@ -1495,7 +1529,7 @@ class TestPlannedImportPower:
         assert float(planned_import_w(problem, plan, simulation)[0]) == pytest.approx(expected_w)
         threshold = _instructed(task, energy_management_plan_of(task, plan, simulation))[0][2]
         # At the reserve the battery is held: the threshold carries no margin.
-        assert threshold == reserve_import_threshold_w(expected_w, 0.0)
+        assert threshold == reserve_import_threshold_w(expected_w)
 
     @pytest.mark.asyncio
     async def test_a_vehicle_charging_from_pv_surplus_adds_no_import(
@@ -1647,10 +1681,10 @@ class TestBatteryImportThresholds:
         simulation = simulate(problem, plan)
         limited = reserve_limited_slots(problem, plan, simulation)
         assert not limited.any()
-        assert battery_import_thresholds(problem, plan, simulation, limited) == [[None, None]]
+        assert battery_import_thresholds(problem, plan, simulation) == [[None, None]]
 
-    def test_a_slot_the_plan_holds_carries_no_margin(self) -> None:
-        """A held battery covers nothing by itself: a margin would leave the excess to the grid."""
+    def test_a_slot_the_plan_holds_carries_the_planned_import(self) -> None:
+        """A held battery covers nothing by itself: every watt beyond the plan comes from it."""
         problem = _problem(
             2,
             (40.0, 40.0),
@@ -1662,10 +1696,10 @@ class TestBatteryImportThresholds:
         simulation = simulate(problem, plan)
         limited = reserve_limited_slots(problem, plan, simulation)
         assert not limited.any()
-        thresholds = battery_import_thresholds(problem, plan, simulation, limited)
+        thresholds = battery_import_thresholds(problem, plan, simulation)
         # Held by the plan above the reserve: the planned import alone.
-        assert thresholds[0][0] == reserve_import_threshold_w(1000.0, 0.0)
-        # Discharging for the house: the margin stays.
+        assert thresholds[0][0] == reserve_import_threshold_w(1000.0)
+        # Discharging for the house: the planned import as well (the threshold changes nothing).
         assert thresholds[0][1] == reserve_import_threshold_w(0.0)
 
     def test_grid_charging_carries_no_threshold_of_the_reserve(self) -> None:
@@ -1680,16 +1714,15 @@ class TestBatteryImportThresholds:
         plan.battery_discharge_limit[0] = 0.0
         plan.battery_pv_charge[0] = 1.0
         simulation = simulate(problem, plan)
-        limited = reserve_limited_slots(problem, plan, simulation)
-        thresholds = battery_import_thresholds(problem, plan, simulation, limited)
+        thresholds = battery_import_thresholds(problem, plan, simulation)
         # Charging in the first slot, held in the second one with the house on the grid.
         assert thresholds[0][0] is None
-        assert thresholds[0][1] == reserve_import_threshold_w(1000.0, 0.0)
+        assert thresholds[0][1] == reserve_import_threshold_w(1000.0)
         # The connection limit stays the threshold of the charging slot.
         limited_grid = dataclasses.replace(problem, grid=GridConnection(import_limit_w=9000.0))
         simulation = simulate(limited_grid, plan)
-        thresholds = battery_import_thresholds(limited_grid, plan, simulation, limited)
-        assert thresholds[0] == [9000.0, reserve_import_threshold_w(1000.0, 0.0)]
+        thresholds = battery_import_thresholds(limited_grid, plan, simulation)
+        assert thresholds[0] == [9000.0, reserve_import_threshold_w(1000.0)]
 
     def test_a_held_full_charge_carries_no_threshold_of_the_reserve(self) -> None:
         """Without grid charging the hold is a plain hold: the battery must still not discharge."""
@@ -1702,6 +1735,5 @@ class TestBatteryImportThresholds:
         plan = repair_plan(problem, Plan.idle(problem))
         plan.battery_discharge_limit[0, 1] = 0.0
         simulation = simulate(problem, plan)
-        limited = reserve_limited_slots(problem, plan, simulation)
-        thresholds = battery_import_thresholds(problem, plan, simulation, limited)
-        assert thresholds[0] == [None, reserve_import_threshold_w(1000.0, 0.0)]
+        thresholds = battery_import_thresholds(problem, plan, simulation)
+        assert thresholds[0] == [None, reserve_import_threshold_w(1000.0)]
