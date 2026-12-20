@@ -284,6 +284,7 @@ def reserve_load_margin_wh(
     end_slot: int,
     slot_seconds: float,
     first_slot_fraction: float = 1.0,
+    running_floor: bool = True,
 ) -> list[float]:
     """Return the load per slot that stands for the reserve of a battery [Wh].
 
@@ -293,9 +294,10 @@ def reserve_load_margin_wh(
     energy once, spread evenly over its duration: a slot carries the share of the time it
     overlaps the occurrence, also where a window does not start or end on a slot boundary.
 
-    An occurrence that has begun carries no margin, and neither does the time of another window
-    it covers (see ``running_reserve_percent``). The reserve is charged before a window; inside
-    it the plan follows the forecast and the battery is free to cover whatever comes.
+    An occurrence that has begun carries no margin. With ``running_floor`` neither does the time
+    of another window it covers, in whole slots (see ``running_reserve_percent``). The reserve
+    is charged before a window; inside it the plan follows the forecast and the battery is free
+    to cover whatever comes.
 
     Where windows overlap, the first window applies for the time they share, as for the reserve
     itself (``reserve_window_percent``); the later window keeps its rate for the rest of its
@@ -313,6 +315,9 @@ def reserve_load_margin_wh(
         slot_seconds: Slot duration [s].
         first_slot_fraction: Part of the first slot still ahead, in (0, 1]; gives the time of
             the run.
+        running_floor: The running occurrences keep the reserve as a floor (threshold peak
+            shaving): the slots they overlap carry no margin. Without it only the order of the
+            windows decides about the time they share.
 
     Returns:
         One margin per slot ``start_slot ... end_slot - 1``; 0.0 outside the windows and in an
@@ -325,12 +330,14 @@ def reserve_load_margin_wh(
     first = slot0_datetime.add(seconds=start_slot * slot_seconds)
     last = slot0_datetime.add(seconds=end_slot * slot_seconds)
     now = (1.0 - first_slot_fraction) * slot_seconds
-    # The slots of a running occurrence keep the reserve as a floor (running_reserve_percent),
-    # whole slots also where it ends inside one: no margin there.
+    # With a floor the slots of a running occurrence keep the reserve (running_reserve_percent),
+    # whole slots also where it ends inside one: no margin there. Without one nothing is kept in
+    # such a slot, so a window that begins later in it keeps its share.
     covered: list[tuple[float, float]] = []
-    for _, begin, end in _running_occurrences(windows, first, last, now):
-        lowest, highest = _slot_span(begin, end, slot_seconds, count)
-        covered.append((lowest * slot_seconds, highest * slot_seconds))
+    if running_floor:
+        for _, begin, end in _running_occurrences(windows, first, last, now):
+            lowest, highest = _slot_span(begin, end, slot_seconds, count)
+            covered.append((lowest * slot_seconds, highest * slot_seconds))
     for window in windows.windows:
         own = getattr(window, "value", None)
         percent = float(own) if own is not None else reserve_percent

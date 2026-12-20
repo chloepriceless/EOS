@@ -463,6 +463,8 @@ class DeviceResolver(ConfigMixin, MeasurementMixin):
             end_slot=grid.control_slots,
             slot_seconds=grid.interval_seconds,
             first_slot_fraction=grid.first_slot_fraction,
+            # Only threshold peak shaving keeps the running window as a floor (_reserve).
+            running_floor=unit.peak_shaving,
         )
         if not any(value > 0.0 for value in margin):
             return []

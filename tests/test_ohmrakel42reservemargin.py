@@ -94,6 +94,7 @@ def _margin(
     slot_seconds: float = 3600,
     day: str = f"{DAY}T00:00:00",
     first_slot_fraction: float = 1.0,
+    running_floor: bool = True,
 ) -> list[float]:
     """Margin of a 10 kWh battery between 10 and 90 % [Wh]."""
     return reserve_load_margin_wh(
@@ -107,6 +108,7 @@ def _margin(
         end_slot=end_slot,
         slot_seconds=slot_seconds,
         first_slot_fraction=first_slot_fraction,
+        running_floor=running_floor,
     )
 
 
@@ -247,6 +249,25 @@ class TestReserveLoadMarginWh:
         assert margin[8] == pytest.approx(2000.0 / 2.5 / 2 + 4000.0 / 13.5 / 2)
         assert sum(margin) == pytest.approx(6000.0)
 
+    def test_without_a_floor_a_window_that_begins_in_the_last_slot_of_a_running_one_keeps_it(
+        self,
+    ) -> None:
+        """06:00-12:30 runs at 10:00, 12:30-14:30 follows; 4 kWh over 2 hours.
+
+        Only with threshold peak shaving the running window keeps its floor in whole slots, so
+        the slot from 12:00 carries no margin. Without it nothing is kept in that slot, and the
+        next window keeps its half hour there: it stands for the reserve once, in full.
+        """
+        windows = _windows(
+            {"start_time": "06:00", "duration": "6 hours 30 minutes"},
+            {"start_time": "12:30", "duration": "2 hours"},
+        )
+        free = _margin(windows, start_slot=10, end_slot=24, running_floor=False)
+        assert free[2:5] == pytest.approx([1000.0, 2000.0, 1000.0])
+        assert sum(free) == pytest.approx(4000.0)
+        floored = _margin(windows, start_slot=10, end_slot=24)
+        assert floored[2:5] == pytest.approx([0.0, 2000.0, 1000.0])
+
     def test_no_margin_without_a_reserve_or_at_the_minimum_soc(self) -> None:
         assert sum(_margin(default_reserve_time_windows(), None)) == 0.0
         assert sum(_margin(default_reserve_time_windows(), 10.0)) == 0.0
@@ -335,6 +356,30 @@ class TestLoadMarginProblem:
         problem = (await _task(config_eos, MARGIN, start=f"{DAY}T10:30:00+01:00")).problem
         assert problem.load_wh[:20] == pytest.approx([100.0] + [200.0] * 19)
         assert problem.load_wh[20:] == pytest.approx([450.0] * 4)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("shaving", "expected"), [(False, 1000.0), (True, 0.0)])
+    async def test_the_slot_a_running_window_ends_in_keeps_a_share_only_without_a_floor(
+        self, config_eos: ConfigEOS, fake_measurement: Any, shaving: bool, expected: float
+    ) -> None:
+        """06:00-12:30 runs at 10:00 and 12:30-14:30 follows, on hourly slots.
+
+        Without threshold peak shaving the running window has no floor: the slot from 12:00
+        carries the half hour of the next window.
+        """
+        windows = {
+            "windows": [
+                {"start_time": "06:00", "duration": "6 hours 30 minutes"},
+                {"start_time": "12:30", "duration": "2 hours"},
+            ]
+        }
+        battery = {
+            **MARGIN,
+            "reserve_soc_time_windows": windows,
+            "adapter_supports_peak_shaving": shaving,
+        }
+        problem = (await _task(config_eos, battery, start=f"{DAY}T10:00:00+01:00")).problem
+        assert problem.load_margin_wh[2:5] == pytest.approx([expected, 2000.0, 1000.0])
 
     @pytest.mark.asyncio
     async def test_quarter_hour_slots_carry_a_quarter_of_the_hour(
