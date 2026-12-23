@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Features
 
+- **Experiment union-a.** Entry of pull request union-a.
 - **MQTT adapter.** `MQTT` in `adapter.provider` publishes the current solution values and device
   instructions to an MQTT broker, with Home Assistant MQTT discovery. In the add-on the broker
   comes from the Supervisor. Together with the Home Assistant adapter the entities get a unique
