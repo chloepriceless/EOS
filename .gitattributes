@@ -8,3 +8,6 @@
 # `goto` unreliably in batch files with LF line endings.
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# Changelog entries that pull requests add at the same place are both kept.
+CHANGELOG.md merge=union
