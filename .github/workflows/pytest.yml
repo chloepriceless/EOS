@@ -66,7 +66,7 @@ jobs:
         run: |
           FILES=$(uv run python scripts/shard_test_files.py 4 ${{ matrix.shard }})
           test -n "$FILES"
-          uv run pytest --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -n auto -v --durations=25 --cov src --cov-report= --junitxml=junit-shard-${{ matrix.shard }}.xml $FILES
+          uv run pytest --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -n auto --dist worksteal -v --durations=25 --cov src --cov-report= --junitxml=junit-shard-${{ matrix.shard }}.xml $FILES
 
       - name: Upload coverage data
         if: always()
