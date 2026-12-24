@@ -7,53 +7,31 @@ permissions:
 env:
   COVERAGE_CORE: sysmon
 jobs:
-  first:
+  paired:
     runs-on: ubuntu-latest
-    name: ${{ matrix.v }}-${{ matrix.shard }}
+    name: ${{ matrix.order }}-${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
-        v: [auto, logical, nocov]
+        order: ["auto logical warm", "warm logical auto"]
         shard: [0, 1, 2, 3]
-    steps: &steps
+    steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13.15"
       - run: pip install uv && uv sync --locked --extra dev
-      - if: matrix.v == 'warm'
-        uses: actions/download-artifact@v8
-        with:
-          pattern: numba-logical-*
-          merge-multiple: true
-          path: numbacache
       - name: Run tests
         run: |
-          lscpu | grep "Model name"
-          export NUMBA_CACHE_DIR=$PWD/numbacache; mkdir -p numbacache; find numbacache -type f | wc -l
+          lscpu | grep -E "Model name|Thread|^CPU\(s\)"
           FILES=$(uv run python scripts/shard_test_files.py 4 ${{ matrix.shard }})
-          N=logical; [ "${{ matrix.v }}" = auto ] && N=auto
-          COV="--cov src --cov-report="; [ "${{ matrix.v }}" = nocov ] && COV=""
-          uv run pytest --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -n $N -v --durations=25 $COV --junitxml=junit.xml $FILES
-      - if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: numba-${{ matrix.v }}-${{ matrix.shard }}
-          path: numbacache
-          if-no-files-found: ignore
-      - if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: junit-${{ matrix.v }}-${{ matrix.shard }}
-          path: junit.xml
-  second:
-    needs: first
-    if: always()
-    runs-on: ubuntu-latest
-    name: ${{ matrix.v }}-${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [warm]
-        shard: [0, 1, 2, 3]
-    steps: *steps
+          run() {
+            uv run pytest --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -v --durations=6 --cov src --cov-report= "$@" $FILES > log.txt 2>&1 || true
+            grep -E "s call|^FAILED| passed" log.txt
+          }
+          # Untimed: byte code of the environment and a filled numba cache
+          NUMBA_CACHE_DIR=$PWD/cache-warm run -n logical > /dev/null
+          for v in ${{ matrix.order }}; do
+            case $v in auto) n=auto; c=$(mktemp -d);; logical) n=logical; c=$(mktemp -d);; warm) n=logical; c=$PWD/cache-warm;; esac
+            s=$(date +%s); NUMBA_CACHE_DIR=$c run -n $n; echo "RESULT ${{ matrix.shard }} $v $(( $(date +%s) - s ))"
+          done
