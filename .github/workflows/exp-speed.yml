@@ -1,0 +1,59 @@
+name: exp-speed
+on:
+  push:
+    branches: [exp/ci-speed]
+permissions:
+  contents: read
+env:
+  COVERAGE_CORE: sysmon
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    name: ${{ matrix.v }}-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [auto, logical, nocov]
+        shard: [0, 1, 2, 3]
+    steps: &steps
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13.15"
+      - run: pip install uv && uv sync --locked --extra dev
+      - if: matrix.v == 'warm'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: numba-logical-*
+          merge-multiple: true
+          path: numbacache
+      - name: Run tests
+        run: |
+          lscpu | grep "Model name"
+          export NUMBA_CACHE_DIR=$PWD/numbacache; mkdir -p numbacache; find numbacache -type f | wc -l
+          FILES=$(uv run python scripts/shard_test_files.py 4 ${{ matrix.shard }})
+          N=logical; [ "${{ matrix.v }}" = auto ] && N=auto
+          COV="--cov src --cov-report="; [ "${{ matrix.v }}" = nocov ] && COV=""
+          uv run pytest --finalize --check-config-side-effect -m "not eos_server and not docs and not docker" -n $N -v --durations=25 $COV --junitxml=junit.xml $FILES
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: numba-${{ matrix.v }}-${{ matrix.shard }}
+          path: numbacache
+          if-no-files-found: ignore
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-${{ matrix.v }}-${{ matrix.shard }}
+          path: junit.xml
+  second:
+    needs: first
+    if: always()
+    runs-on: ubuntu-latest
+    name: ${{ matrix.v }}-${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [warm]
+        shard: [0, 1, 2, 3]
+    steps: *steps
