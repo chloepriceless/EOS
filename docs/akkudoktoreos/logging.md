@@ -189,3 +189,4 @@ curl "http://localhost:8503/v1/logging/log?tail=true&limit=1&level=WARNING"
 The `/v1/logging/log` endpoint needs file logging to be enabled. Otherwise old or no logging
 information is provided.
 :::
+
